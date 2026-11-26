@@ -20,7 +20,6 @@ use axum::Router;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
-use tokio_util::sync::CancellationToken;
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::set_header::SetResponseHeaderLayer;
 use tower_sessions::cookie::SameSite;
@@ -28,7 +27,7 @@ use tower_sessions::{Expiry, MemoryStore, SessionManagerLayer};
 
 use crate::app::App;
 use crate::config::AuthMode;
-use crate::eval::runner::Evaluator;
+use crate::eval::runner::{Evaluator, RunControl};
 use crate::gaia::Question;
 
 /// Progress of a background evaluation, for the run page.
@@ -39,11 +38,12 @@ pub struct JobProgress {
     pub finished: usize,
     pub running: BTreeSet<String>,
     pub done: bool,
+    pub error: Option<String>,
 }
 
 pub struct Job {
     pub run_id: String,
-    pub cancel: CancellationToken,
+    pub control: RunControl,
     pub progress: Arc<Mutex<JobProgress>>,
 }
 
@@ -136,6 +136,7 @@ impl From<crate::eval::store::StoreError> for AppError {
         match error {
             crate::eval::store::StoreError::NotFound(id)
             | crate::eval::store::StoreError::InvalidId(id) => Self::NotFound(id),
+            busy @ crate::eval::store::StoreError::Busy(_) => Self::Conflict(busy.to_string()),
             other => Self::Internal(other.to_string()),
         }
     }
@@ -202,6 +203,7 @@ pub fn router(state: SharedState) -> Router {
         .route("/runs", get(pages::runs).post(pages::start_run))
         .route("/runs/{run_id}", get(pages::run))
         .route("/runs/{run_id}/cancel", post(pages::cancel_run))
+        .route("/runs/{run_id}/abort", post(pages::abort_run))
         .route("/runs/{run_id}/resume", post(pages::resume_run))
         .route("/runs/{run_id}/export", get(pages::export_run))
         .route("/runs/{run_id}/tasks/{task_id}", get(pages::task))

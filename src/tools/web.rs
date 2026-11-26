@@ -8,13 +8,17 @@ use serde::{Deserialize, Serialize};
 
 use super::text::{CachedPage, PageView};
 use super::{TaskContext, ToolError, schema};
+use crate::agent::budget::Service;
 use crate::attachments::{self, FileKind};
+use crate::integrity::IntegrityPolicy;
 use crate::net::SafeHttp;
 use crate::services::{SearchClient, SearchHit};
 
 #[derive(Clone)]
 pub struct WebSearch {
     pub search: SearchClient,
+    pub policy: IntegrityPolicy,
+    pub task: Arc<TaskContext>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -30,6 +34,13 @@ pub struct WebSearchArgs {
 pub struct WebSearchOutput {
     pub query: String,
     pub results: Vec<SearchHit>,
+    /// Results removed by the benchmark-integrity policy.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub withheld_by_policy: usize,
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 impl WebSearch {
@@ -45,7 +56,8 @@ impl Tool for WebSearch {
     fn description(&self) -> String {
         "Search the web. Returns titles, URLs and short snippets. Snippets are often incomplete or \
          outdated: open the most relevant result with fetch_url before relying on a fact. For \
-         Wikipedia content prefer the wikipedia tool."
+         Wikipedia content prefer the wikipedia tool. Search for the facts you need (names, \
+         titles, dates), not for the question itself; queries about benchmark answers are refused."
             .to_owned()
     }
 
@@ -68,10 +80,26 @@ impl Tool for WebSearch {
                 "query must be 1-400 characters".to_owned(),
             ));
         }
+        self.policy
+            .check_search_query(query, &self.task.question)
+            .map_err(ToolError::Refused)?;
+        self.task.meter.acquire(Service::Search)?;
+        self.task
+            .record_source(Self::NAME_STR, format!("search:{query}"));
         let max_results = args.max_results.unwrap_or(6).clamp(1, 10);
-        let results = self.search.search(query, max_results).await?;
+        let hits = self.search.search(query, max_results).await?;
+        let total = hits.len();
+        let results: Vec<SearchHit> = hits
+            .into_iter()
+            .filter(|hit| {
+                url::Url::parse(&hit.url)
+                    .map(|url| self.policy.check_url(&url).is_ok())
+                    .unwrap_or(false)
+            })
+            .collect();
         Ok(WebSearchOutput {
             query: query.to_owned(),
+            withheld_by_policy: total - results.len(),
             results,
         })
     }
@@ -131,7 +159,12 @@ impl Tool for FetchUrl {
         let page = match self.pages.pages.get(&key) {
             Some(page) => page,
             None => {
+                self.pages.record_source(Self::NAME_STR, url);
                 let fetched = self.http.get(url).await?;
+                if fetched.final_url.as_str() != url {
+                    self.pages
+                        .record_source(Self::NAME_STR, fetched.final_url.as_str());
+                }
                 let kind = attachments::detect(
                     fetched.final_url.path(),
                     fetched.content_type.as_deref(),

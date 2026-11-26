@@ -42,6 +42,13 @@ impl Redactor {
         }
     }
 
+    /// Whether `text` contains a configured secret or a credential shape.
+    /// Used to quarantine candidate answers instead of silently rewriting
+    /// them: an answer must be submitted exactly or not at all.
+    pub fn contains_protected(&self, text: &str) -> bool {
+        self.redact(text) != text
+    }
+
     /// Every credential the configuration holds, plus model keys from the
     /// environment (which Rig reads directly).
     pub fn from_config(config: &Config) -> Self {

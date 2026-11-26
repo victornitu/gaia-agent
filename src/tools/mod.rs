@@ -101,7 +101,11 @@ pub struct Services {
 
 impl Services {
     pub fn from_config(config: &Config, python: Option<PythonSandbox>) -> Result<Self, NetError> {
-        let http = SafeHttp::new(config.limits.http_timeout, config.limits.max_download_bytes)?;
+        let http = SafeHttp::with_policy(
+            config.limits.http_timeout,
+            config.limits.max_download_bytes,
+            std::sync::Arc::new(crate::integrity::IntegrityPolicy::new(&config.gaia.api_url)),
+        )?;
         Ok(Self {
             search: config
                 .search
@@ -116,6 +120,15 @@ impl Services {
     }
 
     /// Names of the tools that will be registered, for display.
+    /// Which paid secondary services are configured.
+    pub fn enabled_services(&self) -> crate::agent::budget::EnabledServices {
+        crate::agent::budget::EnabledServices {
+            search: self.search.is_some(),
+            transcription: self.transcriber.is_some(),
+            video: self.video.is_some(),
+        }
+    }
+
     pub fn enabled_tools(&self) -> Vec<&'static str> {
         let mut tools = vec![
             web::FetchUrl::NAME_STR,
@@ -139,6 +152,62 @@ impl Services {
 pub struct TaskContext {
     pub attachment: Option<attachment::LoadedAttachment>,
     pub pages: text::PageCache,
+    /// The question text, for the verbatim-search check.
+    pub question: String,
+    /// The task's absolute deadline; long-running tools stop by it.
+    pub deadline: Option<std::time::Instant>,
+    /// Secondary-service calls made and allowed for this task.
+    pub meter: crate::agent::budget::ServiceMeter,
+    /// Every external source the tools read, for contamination review.
+    pub sources: std::sync::Mutex<Vec<Source>>,
+}
+
+/// One external source consulted by a tool.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct Source {
+    pub tool: String,
+    /// A URL, `search:<query>`, or `attachment:<name>`.
+    pub reference: String,
+}
+
+impl TaskContext {
+    pub fn new(
+        question: &str,
+        attachment: Option<attachment::LoadedAttachment>,
+        limits: &Limits,
+        deadline: Option<std::time::Instant>,
+    ) -> Self {
+        Self {
+            attachment,
+            pages: text::PageCache::default(),
+            question: question.to_owned(),
+            deadline,
+            meter: crate::agent::budget::ServiceMeter::new(limits),
+            sources: std::sync::Mutex::default(),
+        }
+    }
+
+    pub fn record_source(&self, tool: &str, reference: impl Into<String>) {
+        let reference = reference.into();
+        if let Ok(mut sources) = self.sources.lock()
+            && sources.len() < 500
+            && !sources
+                .iter()
+                .any(|source| source.tool == tool && source.reference == reference)
+        {
+            sources.push(Source {
+                tool: tool.to_owned(),
+                reference,
+            });
+        }
+    }
+
+    pub fn sources(&self) -> Vec<Source> {
+        self.sources
+            .lock()
+            .map(|sources| sources.clone())
+            .unwrap_or_default()
+    }
 }
 
 /// Registers this task's tools on a Rig agent builder.
@@ -172,9 +241,14 @@ impl Toolkit {
             .tool(video::YoutubeVideo {
                 http: services.http.clone(),
                 analyzer: services.video.clone(),
+                task: task.clone(),
             });
         if let Some(search) = services.search.clone() {
-            builder = builder.tool(web::WebSearch { search });
+            builder = builder.tool(web::WebSearch {
+                search,
+                policy: services.http.policy().clone(),
+                task: task.clone(),
+            });
         }
         if let Some(python) = services.python.clone() {
             builder = builder.tool(python::RunPython {

@@ -3,18 +3,55 @@
 //! Attachments are untrusted bytes. They are identified by content first
 //! (magic numbers via `infer`, UTF-8 validity) and by file extension second,
 //! parsed in memory by Rust libraries, and never executed or written to disk
-//! under an attacker-chosen name. Archive members are read in memory with
-//! limits on member count and decompressed size.
+//! under an attacker-chosen name.
+//!
+//! # Resource limits
+//!
+//! A download limit bounds the *compressed* input only. Parsing is bounded
+//! separately:
+//!
+//! | Resource | Bound |
+//! | --- | --- |
+//! | Zip containers (zip, docx, pptx, xlsx) | preflight of the central directory: member count, declared sizes, compression ratio |
+//! | Each member we decompress ourselves | read through `take`, so a lying header cannot exceed the cap |
+//! | xlsx cells | streamed; rows and columns beyond the caps are skipped, never allocated |
+//! | Extracted text | truncated to [`MAX_EXTRACTED_CHARS`] |
+//! | Parser time | [`PARSE_TIMEOUT`] per document |
+//! | Parser concurrency | [`MAX_CONCURRENT_PARSERS`] blocking threads |
+//!
+//! What is not bounded: a parser thread cannot be killed, so one that hangs
+//! past the timeout keeps its slot (and its memory) until it finishes; the
+//! semaphore keeps such threads from piling up. The legacy `xls`, `xlsb` and
+//! `ods` formats are read by calamine as whole ranges, so a crafted file can
+//! still make calamine allocate in proportion to the cell coordinates it
+//! declares. Memory is not capped per parser (that would need a separate
+//! process).
 
+use std::collections::BTreeMap;
 use std::io::{Cursor, Read};
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
-use calamine::{Data, Reader};
+use calamine::{Data, Reader, Sheets};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 const MAX_ARCHIVE_MEMBERS: usize = 200;
+const MAX_OFFICE_MEMBERS: usize = 2_000;
 const MAX_ARCHIVE_UNCOMPRESSED: u64 = 64 * 1024 * 1024;
+const MAX_TOTAL_DECLARED: u64 = 256 * 1024 * 1024;
+/// Compression ratio above which a large member is treated as a bomb.
+const MAX_COMPRESSION_RATIO: u64 = 200;
+const MAX_SHEETS: usize = 64;
 const MAX_SHEET_ROWS: usize = 5_000;
+const MAX_SHEET_COLUMNS: usize = 256;
+const MAX_SHEET_CELLS: usize = 500_000;
+pub const MAX_EXTRACTED_CHARS: usize = 2_000_000;
+pub const PARSE_TIMEOUT: Duration = Duration::from_secs(60);
+pub const MAX_CONCURRENT_PARSERS: usize = 2;
+
+static PARSERS: LazyLock<Arc<tokio::sync::Semaphore>> =
+    LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PARSERS)));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -117,26 +154,108 @@ pub fn image_media_type(bytes: &[u8]) -> Option<&'static str> {
 }
 
 /// Convert a document to text for the model. CPU-bound parsing runs on the
-/// blocking pool, and a parser panic becomes an error instead of a crash.
+/// blocking pool under a concurrency limit and a timeout, and a parser
+/// panic becomes an error instead of a crash.
 pub async fn extract_text(kind: FileKind, bytes: bytes::Bytes) -> Result<String, ExtractError> {
-    tokio::task::spawn_blocking(move || {
+    let parse_error = |reason: String| ExtractError::Parse { kind, reason };
+    let permit = PARSERS
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|error| parse_error(error.to_string()))?;
+    let parsing = tokio::task::spawn_blocking(move || {
+        // Held by the thread: a parser that outlives the timeout keeps its slot.
+        let _permit = permit;
         std::panic::catch_unwind(|| extract_text_sync(kind, &bytes)).unwrap_or_else(|_| {
             Err(ExtractError::Parse {
                 kind,
                 reason: "the parser panicked on this input".to_owned(),
             })
         })
-    })
-    .await
-    .unwrap_or_else(|error| {
-        Err(ExtractError::Parse {
-            kind,
+    });
+    match tokio::time::timeout(PARSE_TIMEOUT, parsing).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(error)) => Err(parse_error(error.to_string())),
+        Err(_) => Err(parse_error(format!(
+            "parsing took longer than {} s",
+            PARSE_TIMEOUT.as_secs()
+        ))),
+    }
+}
+
+/// Truncate extracted text to [`MAX_EXTRACTED_CHARS`], marking the cut.
+fn cap_text(text: String) -> String {
+    if text.len() <= MAX_EXTRACTED_CHARS {
+        return text;
+    }
+    let mut capped: String = text.chars().take(MAX_EXTRACTED_CHARS).collect();
+    if capped.len() < text.len() {
+        capped.push_str("\n…[document truncated]");
+    }
+    capped
+}
+
+/// Check a zip container's central directory before decompressing it.
+fn zip_preflight(bytes: &[u8], max_members: usize) -> Result<(), ExtractError> {
+    let mut archive =
+        zip::ZipArchive::new(Cursor::new(bytes)).map_err(|error| ExtractError::Parse {
+            kind: FileKind::Zip,
             reason: error.to_string(),
-        })
-    })
+        })?;
+    if archive.len() > max_members {
+        return Err(ExtractError::ArchiveLimit(format!(
+            "{} members (limit {max_members})",
+            archive.len()
+        )));
+    }
+    let mut total: u64 = 0;
+    for index in 0..archive.len() {
+        let member = archive
+            .by_index_raw(index)
+            .map_err(|error| ExtractError::Parse {
+                kind: FileKind::Zip,
+                reason: error.to_string(),
+            })?;
+        let (size, compressed) = (member.size(), member.compressed_size().max(1));
+        let name = member
+            .name()
+            .map(|name| name.into_owned())
+            .unwrap_or_else(|_| format!("#{index}"));
+        if size > MAX_ARCHIVE_UNCOMPRESSED {
+            return Err(ExtractError::ArchiveLimit(format!(
+                "member `{name}` declares {size} bytes"
+            )));
+        }
+        if size > 1024 * 1024 && size / compressed > MAX_COMPRESSION_RATIO {
+            return Err(ExtractError::ArchiveLimit(format!(
+                "member `{name}` has a compression ratio above {MAX_COMPRESSION_RATIO}:1"
+            )));
+        }
+        total = total.saturating_add(size);
+    }
+    if total > MAX_TOTAL_DECLARED {
+        return Err(ExtractError::ArchiveLimit(format!(
+            "the archive declares {total} bytes in total"
+        )));
+    }
+    Ok(())
 }
 
 pub fn extract_text_sync(kind: FileKind, bytes: &[u8]) -> Result<String, ExtractError> {
+    extract_uncapped(kind, bytes).map(cap_text)
+}
+
+fn extract_uncapped(kind: FileKind, bytes: &[u8]) -> Result<String, ExtractError> {
+    if matches!(kind, FileKind::Docx | FileKind::Pptx | FileKind::Zip)
+        || (kind == FileKind::Spreadsheet && bytes.starts_with(b"PK"))
+    {
+        let members = if kind == FileKind::Zip {
+            MAX_ARCHIVE_MEMBERS
+        } else {
+            MAX_OFFICE_MEMBERS
+        };
+        zip_preflight(bytes, members)?;
+    }
     match kind {
         FileKind::Text | FileKind::Code | FileKind::Csv | FileKind::Json => {
             Ok(String::from_utf8_lossy(bytes).into_owned())
@@ -166,43 +285,141 @@ pub fn extract_text_sync(kind: FileKind, bytes: &[u8]) -> Result<String, Extract
 /// Every sheet as CSV, preceded by its name. Values are rendered exactly
 /// (no rounding), so arithmetic downstream sees the stored numbers.
 pub fn spreadsheet_text(bytes: &[u8]) -> Result<String, ExtractError> {
-    let sheets = spreadsheet_csv(bytes)?;
+    let sheets = spreadsheet_sheets(bytes)?;
     let mut text = String::new();
-    for (name, csv) in sheets {
-        text.push_str(&format!("## Sheet: {name}\n{csv}\n"));
+    for sheet in sheets {
+        text.push_str(&format!("## Sheet: {}\n", sheet.name));
+        if sheet.truncated {
+            text.push_str(&format!(
+                "(cells beyond {MAX_SHEET_ROWS} rows or {MAX_SHEET_COLUMNS} columns are omitted)\n"
+            ));
+        }
+        text.push_str(&sheet.csv);
+        text.push('\n');
     }
     Ok(text)
 }
 
+/// One worksheet rendered as CSV.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sheet {
+    pub name: String,
+    pub csv: String,
+    /// Cells beyond the row or column cap were omitted.
+    pub truncated: bool,
+}
+
 /// Each sheet's name and CSV rendering.
 pub fn spreadsheet_csv(bytes: &[u8]) -> Result<Vec<(String, String)>, ExtractError> {
+    Ok(spreadsheet_sheets(bytes)?
+        .into_iter()
+        .map(|sheet| (sheet.name, sheet.csv))
+        .collect())
+}
+
+/// Every worksheet, bounded. The grid starts at the first used row and
+/// column, as calamine's ranges do.
+pub fn spreadsheet_sheets(bytes: &[u8]) -> Result<Vec<Sheet>, ExtractError> {
     let parse = |reason: String| ExtractError::Parse {
         kind: FileKind::Spreadsheet,
         reason,
     };
+    if bytes.starts_with(b"PK") {
+        zip_preflight(bytes, MAX_OFFICE_MEMBERS)?;
+    }
     let mut workbook = calamine::open_workbook_auto_from_rs(Cursor::new(bytes.to_vec()))
         .map_err(|error| parse(error.to_string()))?;
+    let names = workbook.sheet_names();
+    if names.len() > MAX_SHEETS {
+        return Err(parse(format!(
+            "{} sheets (limit {MAX_SHEETS})",
+            names.len()
+        )));
+    }
     let mut sheets = Vec::new();
-    for name in workbook.sheet_names() {
-        let range = workbook
-            .worksheet_range(&name)
-            .map_err(|error| parse(error.to_string()))?;
-        let mut writer = csv::Writer::from_writer(Vec::new());
-        for row in range.rows().take(MAX_SHEET_ROWS) {
-            let cells: Vec<String> = row.iter().map(cell_text).collect();
-            writer
-                .write_record(&cells)
-                .map_err(|error| parse(error.to_string()))?;
+    for name in names {
+        let mut cells: BTreeMap<(u32, u32), String> = BTreeMap::new();
+        let mut truncated = false;
+        let mut keep = |row: u32, column: u32, text: String, truncated: &mut bool| {
+            if row as usize >= MAX_SHEET_ROWS || column as usize >= MAX_SHEET_COLUMNS {
+                *truncated = true;
+                return Ok(());
+            }
+            if cells.len() >= MAX_SHEET_CELLS {
+                return Err(parse(format!("more than {MAX_SHEET_CELLS} cells")));
+            }
+            if !text.is_empty() {
+                cells.insert((row, column), text);
+            }
+            Ok(())
+        };
+        match &mut workbook {
+            // xlsx is streamed: a cell declared at XFD1048576 is skipped,
+            // never allocated.
+            Sheets::Xlsx(xlsx) => {
+                let mut reader = xlsx
+                    .worksheet_cells_reader(&name)
+                    .map_err(|error| parse(error.to_string()))?;
+                while let Some(cell) = reader
+                    .next_cell()
+                    .map_err(|error| parse(error.to_string()))?
+                {
+                    let (row, column) = cell.get_position();
+                    let value: Data = cell.get_value().clone().into();
+                    keep(row, column, cell_text(&value), &mut truncated)?;
+                }
+            }
+            other => {
+                let range = other
+                    .worksheet_range(&name)
+                    .map_err(|error| parse(error.to_string()))?;
+                let (top, left) = range.start().unwrap_or((0, 0));
+                for (row_index, row) in range.rows().enumerate() {
+                    for (column_index, value) in row.iter().enumerate() {
+                        keep(
+                            top + row_index as u32,
+                            left + column_index as u32,
+                            cell_text(value),
+                            &mut truncated,
+                        )?;
+                    }
+                }
+            }
         }
-        let csv = String::from_utf8(
-            writer
-                .into_inner()
-                .map_err(|error| parse(error.to_string()))?,
-        )
-        .map_err(|error| parse(error.to_string()))?;
-        sheets.push((name, csv));
+        let csv = grid_csv(&cells).map_err(parse)?;
+        sheets.push(Sheet {
+            name,
+            csv,
+            truncated,
+        });
     }
     Ok(sheets)
+}
+
+/// Render sparse cells as a dense CSV grid from the first used row and
+/// column to the last.
+fn grid_csv(cells: &BTreeMap<(u32, u32), String>) -> Result<String, String> {
+    let Some(top) = cells.keys().map(|(row, _)| *row).min() else {
+        return Ok(String::new());
+    };
+    let bottom = cells.keys().map(|(row, _)| *row).max().unwrap_or(top);
+    let left = cells.keys().map(|(_, column)| *column).min().unwrap_or(0);
+    let right = cells
+        .keys()
+        .map(|(_, column)| *column)
+        .max()
+        .unwrap_or(left);
+    let mut writer = csv::Writer::from_writer(Vec::new());
+    for row in top..=bottom {
+        let record: Vec<&str> = (left..=right)
+            .map(|column| cells.get(&(row, column)).map_or("", String::as_str))
+            .collect();
+        writer
+            .write_record(&record)
+            .map_err(|error| error.to_string())?;
+    }
+    String::from_utf8(writer.into_inner().map_err(|error| error.to_string())?)
+        .map_err(|error| error.to_string())
 }
 
 fn cell_text(cell: &Data) -> String {
@@ -472,6 +689,95 @@ mod tests {
         assert_eq!(safe_file_name("my file (1).xlsx"), "my_file__1_.xlsx");
         assert_eq!(safe_file_name(""), "attachment");
         assert_eq!(safe_file_name(".."), "attachment");
+    }
+
+    fn xlsx(sheet_xml: &str) -> Vec<u8> {
+        let content_types = br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#;
+        let rels = br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#;
+        let workbook = br#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
+        let workbook_rels = br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#;
+        zip_with(&[
+            ("[Content_Types].xml", content_types),
+            ("_rels/.rels", rels),
+            ("xl/workbook.xml", workbook),
+            ("xl/_rels/workbook.xml.rels", workbook_rels),
+            ("xl/worksheets/sheet1.xml", sheet_xml.as_bytes()),
+        ])
+    }
+
+    const SHEET_HEAD: &str = r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#;
+
+    #[test]
+    fn spreadsheets_render_as_csv() {
+        let sheet = format!(
+            r#"{SHEET_HEAD}<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>item</t></is></c><c r="B1" t="inlineStr"><is><t>price</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>tea, green</t></is></c><c r="B2"><v>3.5</v></c></row></sheetData></worksheet>"#
+        );
+        let sheets = spreadsheet_sheets(&xlsx(&sheet)).expect("parses");
+        assert_eq!(sheets.len(), 1);
+        assert_eq!(sheets[0].name, "Data");
+        assert_eq!(sheets[0].csv, "item,price\n\"tea, green\",3.5\n");
+        assert!(!sheets[0].truncated);
+    }
+
+    /// S-02: a tiny file declaring a cell at the last row and column used
+    /// to be read as a dense range (about 17 billion cells). The streamed
+    /// reader skips cells beyond the caps instead of allocating them.
+    #[test]
+    fn far_away_cells_are_skipped_not_allocated() {
+        let sheet = format!(
+            r#"{SHEET_HEAD}<dimension ref="A1:XFD1048576"/><sheetData><row r="1"><c r="A1"><v>1</v></c></row><row r="1048576"><c r="XFD1048576"><v>2</v></c></row></sheetData></worksheet>"#
+        );
+        let started = std::time::Instant::now();
+        let sheets = spreadsheet_sheets(&xlsx(&sheet)).expect("parses");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(sheets[0].csv, "1\n");
+        assert!(sheets[0].truncated);
+        let text = spreadsheet_text(&xlsx(&sheet)).expect("text");
+        assert!(text.contains("are omitted"), "{text}");
+    }
+
+    #[test]
+    fn office_bombs_and_member_floods_are_refused_before_parsing() {
+        // A docx whose document part inflates to 70 MiB of zeros.
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        writer
+            .start_file(
+                "word/document.xml",
+                zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated),
+            )
+            .expect("start");
+        writer
+            .write_all(&vec![b' '; 70 * 1024 * 1024])
+            .expect("write");
+        let bomb = writer.finish().expect("finish").into_inner();
+        assert!(bomb.len() < 1_000_000);
+        assert!(matches!(
+            extract_text_sync(FileKind::Docx, &bomb),
+            Err(ExtractError::ArchiveLimit(_))
+        ));
+        let names: Vec<String> = (0..2_500).map(|index| format!("f{index}.txt")).collect();
+        let members: Vec<(&str, &[u8])> = names
+            .iter()
+            .map(|name| (name.as_str(), b"x".as_slice()))
+            .collect();
+        let flood = zip_with(&members);
+        assert!(matches!(
+            extract_text_sync(FileKind::Pptx, &flood),
+            Err(ExtractError::ArchiveLimit(_))
+        ));
+        assert!(matches!(
+            spreadsheet_sheets(&flood),
+            Err(ExtractError::ArchiveLimit(_))
+        ));
+    }
+
+    #[test]
+    fn extracted_text_is_capped() {
+        let big = "a".repeat(MAX_EXTRACTED_CHARS + 10);
+        let text = extract_text_sync(FileKind::Text, big.as_bytes()).expect("text");
+        assert!(text.ends_with("[document truncated]"));
+        assert!(text.chars().count() < MAX_EXTRACTED_CHARS + 50);
     }
 
     #[test]

@@ -74,7 +74,7 @@ impl SearchClient {
         let base = self.base_url.as_deref().unwrap_or("https://api.tavily.com");
         let response = self
             .http
-            .client()
+            .api_client()
             .post(format!("{base}/search"))
             .bearer_auth(self.config.api_key.expose())
             .json(&serde_json::json!({
@@ -121,7 +121,7 @@ impl SearchClient {
             .unwrap_or("https://api.search.brave.com");
         let response = self
             .http
-            .client()
+            .api_client()
             .get(format!("{base}/res/v1/web/search"))
             .header("X-Subscription-Token", self.config.api_key.expose())
             .header("Accept", "application/json")

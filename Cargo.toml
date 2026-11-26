@@ -2,7 +2,7 @@
 name = "gaia-agent"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.97.1"
+rust-version = "1.100"
 description = "A GAIA benchmark agent for the Hugging Face Agents Course, built in Rust with Rig"
 license = "Apache-2.0"
 repository = "https://huggingface.co/spaces/victornitu/Final_Assignment_Template"
@@ -81,6 +81,9 @@ wiremock = "0.6"
 
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
+# Only to generate a throwaway signing key for the mock OIDC provider in
+# tests/oidc.rs; already in the tree through openidconnect.
+rsa = { version = "=0.9.10", features = ["getrandom"] }
 
 [profile.release]
 lto = "thin"

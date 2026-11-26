@@ -1,49 +1,55 @@
-//! Evaluation and submission against a mocked scoring API and a scripted
-//! model. Nothing here touches the real API or a paid model.
+//! Evaluation runs, persistence, resume, cancellation and submission,
+//! against mocked scoring APIs and scripted or mock-served models. Nothing
+//! here touches the real scoring API or a paid model.
+//!
+//! Regression tests for review findings P1-01 (run-level spend), P1-04
+//! (submission acquisition), P2-01 (experiment identity), P2-02
+//! (persistence failures), P2-04 (cancellation) and P2-05 (score metrics).
+
+mod common;
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use gaia_agent::agent::{GaiaAgent, ModelHandle, TaskStatus};
-use gaia_agent::config::{Limits, ModelConfig};
-use gaia_agent::eval::runner::Evaluator;
-use gaia_agent::eval::store::{RunStatus, RunStore, SubmissionState};
-use gaia_agent::eval::submission::{self, SubmissionError};
-use gaia_agent::eval::summarize;
-use gaia_agent::gaia::{GaiaClient, Question};
+use common::*;
+use gaia_agent::agent::governor::TraceEvent;
+use gaia_agent::agent::{ModelHandle, TaskStatus};
+use gaia_agent::config::{Limits, UnknownCostPolicy};
+use gaia_agent::eval::runner::{EvalError, Evaluator, Progress, ProgressSink, RunControl};
+use gaia_agent::eval::store::{RunStatus, RunStore, StoreError, SubmissionRecord, SubmissionState};
+use gaia_agent::eval::submission::{self, Approval, SubmissionError};
+use gaia_agent::eval::{score_report, summarize, summarize_with_attempts};
+use gaia_agent::gaia::{GaiaClient, Question, ScoreResponse};
+use gaia_agent::integrity::IntegrityPolicy;
 use gaia_agent::net::SafeHttp;
 use gaia_agent::redact::Redactor;
 use gaia_agent::tools::Services;
 use rig::completion::Usage;
 use rig::test_utils::{MockCompletionModel, MockTurn};
 use serde_json::json;
-use tokio_util::sync::CancellationToken;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const CODE_URL: &str =
     "https://huggingface.co/spaces/victornitu/Final_Assignment_Template/tree/main";
+const USER: &str = "victornitu";
 
 fn questions() -> Vec<Question> {
     vec![
+        question("task-a", "Question A?"),
         Question {
-            task_id: "task-a".into(),
-            question: "Question A?".into(),
-            level: Some("1".into()),
-            file_name: String::new(),
-        },
-        Question {
-            task_id: "task-b".into(),
-            question: "Sum the file.".into(),
-            level: Some("1".into()),
             file_name: "numbers.csv".into(),
+            ..question("task-b", "Sum the file.")
         },
-        Question {
-            task_id: "task-c".into(),
-            question: "Question C?".into(),
-            level: Some("1".into()),
-            file_name: String::new(),
-        },
+        question("task-c", "Question C?"),
+    ]
+}
+
+fn no_attachments() -> Vec<Question> {
+    vec![
+        question("task-a", "Question A?"),
+        question("task-c", "Question C?"),
+        question("task-d", "Question D?"),
     ]
 }
 
@@ -62,182 +68,119 @@ async fn scoring_api() -> MockServer {
     server
 }
 
-struct Fixture {
-    _dir: tempfile::TempDir,
-    store: RunStore,
-    gaia: GaiaClient,
-    model: MockCompletionModel,
-    evaluator: Evaluator,
-}
-
-fn fixture(server: &MockServer, turns: Vec<MockTurn>, limits: Limits, priced: bool) -> Fixture {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let store = RunStore::new(dir.path());
-    let gaia = GaiaClient::new(server.uri(), Duration::from_secs(5), 1_000_000).expect("client");
-    let model = MockCompletionModel::from_turns(turns);
-    let mut handle = ModelHandle::custom(model.clone(), "anthropic/claude-sonnet-5-5");
-    if priced {
-        handle.spec = rig::catalog::Catalog::builtin()
-            .resolve("anthropic/claude-sonnet-5-5")
-            .ok()
-            .map(|resolved| resolved.shared());
-    }
-    let services = Services {
-        http: SafeHttp::new(Duration::from_secs(5), 1_000_000).expect("http"),
-        search: None,
-        transcriber: None,
-        video: None,
-        python: None,
-        limits,
-    };
-    let config = ModelConfig {
-        reference: "anthropic/claude-sonnet-5-5".into(),
-        max_output_tokens: 1_024,
-        temperature: None,
-        reasoning_effort: None,
-        prompt_cache: false,
-        api_key: None,
-    };
-    let agent = Arc::new(GaiaAgent::new(
-        handle,
-        config,
-        services,
-        Redactor::default(),
-    ));
-    let evaluator = Evaluator {
-        agent,
-        gaia: gaia.clone(),
-        store: store.clone(),
-    };
-    Fixture {
-        _dir: dir,
-        store,
-        gaia,
-        model,
-        evaluator,
-    }
-}
-
 fn limits() -> Limits {
     Limits {
         concurrency: 1,
         task_retries: 0,
         max_cost_usd_per_run: None,
         task_timeout: Duration::from_secs(30),
+        unknown_cost: UnknownCostPolicy::Allow,
         ..Limits::default()
     }
 }
 
+struct Fixture {
+    dir: Arc<tempfile::TempDir>,
+    store: RunStore,
+    gaia: GaiaClient,
+    evaluator: Evaluator,
+}
+
+fn evaluator_for(
+    dir: &Arc<tempfile::TempDir>,
+    server: &MockServer,
+    handle: ModelHandle,
+    services: Services,
+) -> Fixture {
+    let store = RunStore::new(dir.path());
+    let gaia = GaiaClient::new(server.uri(), Duration::from_secs(5), 1_000_000)
+        .expect("client")
+        .with_submit_timeout(Duration::from_millis(500));
+    let mut evaluator = Evaluator::new(
+        Arc::new(agent_with(handle, services, Redactor::default())),
+        gaia.clone(),
+        store.clone(),
+    );
+    // Development builds are often from an uncommitted tree; the source
+    // rule has its own test below.
+    evaluator.allow_source_change = true;
+    Fixture {
+        dir: dir.clone(),
+        store,
+        gaia,
+        evaluator,
+    }
+}
+
+fn public_services(limits: Limits) -> Services {
+    services(
+        SafeHttp::new(Duration::from_secs(5), 1_000_000).expect("http"),
+        None,
+        limits,
+    )
+}
+
+fn fixture(server: &MockServer, model: &MockCompletionModel, limits: Limits) -> Fixture {
+    let dir = Arc::new(tempfile::tempdir().expect("tempdir"));
+    evaluator_for(
+        &dir,
+        server,
+        ModelHandle::custom(model.clone(), SONNET),
+        public_services(limits),
+    )
+}
+
+fn create(f: &Fixture, questions: Vec<Question>) -> String {
+    f.store
+        .create("mock", json!({}), questions, None)
+        .expect("run")
+        .id
+}
+
+async fn run(f: &Fixture, run_id: &str) -> Result<gaia_agent::eval::store::RunManifest, EvalError> {
+    f.evaluator.run(run_id, RunControl::default(), None).await
+}
+
+// ------------------------------------------------------------ evaluation
+
 #[tokio::test]
-async fn evaluates_all_tasks_and_persists_results() {
+async fn evaluates_all_tasks_and_persists_results_and_identity() {
     let server = scoring_api().await;
-    let turns = vec![
+    let model = MockCompletionModel::from_turns([
         MockTurn::text("FINAL ANSWER: alpha"),
         MockTurn::tool_call("c1", "read_attachment", json!({})),
         MockTurn::text("The file sums to 6.\nFINAL ANSWER: 6"),
         MockTurn::text("FINAL ANSWER: gamma"),
-    ];
-    let f = fixture(&server, turns, limits(), false);
-    let questions = f.gaia.questions().await.expect("questions");
-    let manifest = f
-        .store
-        .create("mock", json!({}), questions, None)
-        .expect("run");
-    let finished = f
-        .evaluator
-        .run(&manifest.id, CancellationToken::new(), None)
-        .await
-        .expect("runs");
+    ]);
+    let f = fixture(&server, &model, limits());
+    let run_id = create(&f, f.gaia.questions().await.expect("questions"));
+    let finished = run(&f, &run_id).await.expect("runs");
     assert_eq!(finished.status, RunStatus::Completed);
+    let experiment = finished
+        .experiment
+        .expect("identity recorded on first execution");
+    assert_eq!(experiment.fingerprint, f.evaluator.experiment.fingerprint);
+    assert_eq!(experiment.rig_version, "0.47.1");
 
-    let results = f.store.load_results(&manifest.id).expect("results");
-    assert_eq!(results.len(), 3);
+    let results = f.store.load_results(&run_id).expect("results");
     let answers: Vec<_> = results
         .iter()
         .map(|result| result.answer.clone().unwrap_or_default())
         .collect();
     assert_eq!(answers, ["alpha", "6", "gamma"]);
-    let with_file = &results[1];
     assert_eq!(
-        with_file
-            .attachment
-            .as_ref()
-            .map(|attachment| attachment.file_name.as_str()),
-        Some("numbers.csv")
+        f.store
+            .load_attempts(&run_id, "task-b")
+            .expect("attempts")
+            .len(),
+        1
     );
-
     let summary = summarize(3, &results);
     assert_eq!(summary.answered, 3);
-    assert!((summary.completion_rate - 1.0).abs() < f64::EPSILON);
     assert_eq!(
         summary.tool_reliability.get("read_attachment"),
         Some(&(1, 0))
     );
-}
-
-#[tokio::test]
-async fn resume_runs_only_unfinished_and_failed_tasks() {
-    let server = scoring_api().await;
-    // Only two model replies: task-a is already done, task-b failed before.
-    let turns = vec![
-        MockTurn::text("FINAL ANSWER: b"),
-        MockTurn::text("FINAL ANSWER: c"),
-    ];
-    let f = fixture(&server, turns, limits(), false);
-    let manifest = f
-        .store
-        .create("mock", json!({}), questions(), None)
-        .expect("run");
-
-    let first = MockCompletionModel::from_turns([
-        MockTurn::text("FINAL ANSWER: a"),
-        MockTurn::error("boom"),
-    ]);
-    let earlier = fixture(
-        &server,
-        vec![],
-        Limits {
-            concurrency: 1,
-            ..limits()
-        },
-        false,
-    );
-    let earlier_agent = GaiaAgent::new(
-        ModelHandle::custom(first, "mock"),
-        ModelConfig {
-            reference: "mock".into(),
-            max_output_tokens: 256,
-            temperature: None,
-            reasoning_effort: None,
-            prompt_cache: false,
-            api_key: None,
-        },
-        earlier.evaluator.agent.services.clone(),
-        Redactor::default(),
-    );
-    let a = earlier_agent.solve(&questions()[0], None).await;
-    let b = earlier_agent.solve(&questions()[2], None).await;
-    assert_eq!(b.status, TaskStatus::Failed);
-    f.store.save_result(&manifest.id, &a).expect("save");
-    let mut failed_b = b.clone();
-    failed_b.task_id = "task-b".into();
-    f.store.save_result(&manifest.id, &failed_b).expect("save");
-    f.store
-        .set_status(&manifest.id, RunStatus::Running)
-        .expect("status");
-    assert_eq!(f.store.recover_interrupted().expect("recover").len(), 1);
-
-    f.evaluator
-        .run(&manifest.id, CancellationToken::new(), None)
-        .await
-        .expect("resumes");
-    assert_eq!(f.model.request_count(), 2, "task-a was not re-run");
-    let results = f.store.load_results(&manifest.id).expect("results");
-    let answers: Vec<_> = results
-        .iter()
-        .map(|result| result.answer.clone().unwrap_or_default())
-        .collect();
-    assert_eq!(answers, ["a", "b", "c"]);
 }
 
 #[tokio::test]
@@ -247,23 +190,13 @@ async fn attachment_download_failures_are_recorded_per_task() {
         .respond_with(ResponseTemplate::new(404).set_body_json(json!({"detail": "missing"})))
         .mount(&server)
         .await;
-    let f = fixture(
-        &server,
-        vec![MockTurn::text("FINAL ANSWER: x")],
-        limits(),
-        false,
-    );
-    let manifest = f
-        .store
-        .create("mock", json!({}), vec![questions()[1].clone()], None)
-        .expect("run");
-    f.evaluator
-        .run(&manifest.id, CancellationToken::new(), None)
-        .await
-        .expect("runs");
+    let model = MockCompletionModel::from_turns([MockTurn::text("FINAL ANSWER: x")]);
+    let f = fixture(&server, &model, limits());
+    let run_id = create(&f, vec![questions()[1].clone()]);
+    run(&f, &run_id).await.expect("runs");
     let result = f
         .store
-        .load_result(&manifest.id, "task-b")
+        .load_result(&run_id, "task-b")
         .expect("load")
         .expect("saved");
     assert_eq!(result.status, TaskStatus::Failed);
@@ -271,159 +204,597 @@ async fn attachment_download_failures_are_recorded_per_task() {
         result
             .error
             .as_deref()
-            .is_some_and(|error| error.contains("404")),
-        "{:?}",
-        result.error
+            .is_some_and(|error| error.contains("404"))
     );
     assert_eq!(
-        f.model.request_count(),
+        model.request_count(),
         0,
         "no model call without the attachment"
     );
 }
 
+/// P2-01 and P1-01: a resume re-runs only what failed, keeps every
+/// attempt, and spend includes the failed attempts.
 #[tokio::test]
-async fn cancellation_stops_new_tasks() {
+async fn resume_reruns_failures_and_keeps_attempt_history_and_spend() {
     let server = scoring_api().await;
-    let f = fixture(
-        &server,
-        vec![MockTurn::text("FINAL ANSWER: a")],
-        limits(),
-        false,
+    let usage = |input| Usage::new().input_tokens(input).output_tokens(1_000);
+    let first = MockCompletionModel::from_turns([
+        MockTurn::text("FINAL ANSWER: a").with_usage(usage(10_000)),
+        MockTurn::tool_call(
+            "1",
+            "calculator",
+            json!({"operation": "evaluate", "expression": "1+1"}),
+        )
+        .with_usage(usage(20_000)),
+        MockTurn::error("boom"),
+        MockTurn::text("FINAL ANSWER: d").with_usage(usage(10_000)),
+    ]);
+    let dir = Arc::new(tempfile::tempdir().expect("tempdir"));
+    let f1 = evaluator_for(&dir, &server, priced(&first), public_services(limits()));
+    let run_id = create(&f1, no_attachments());
+    let manifest = run(&f1, &run_id).await.expect("runs");
+    assert_eq!(
+        manifest.status,
+        RunStatus::Completed,
+        "every task has a terminal result"
     );
-    let manifest = f
+    let failed = f1
         .store
-        .create("mock", json!({}), questions(), None)
-        .expect("run");
-    let cancel = CancellationToken::new();
-    cancel.cancel();
-    let finished = f
-        .evaluator
-        .run(&manifest.id, cancel, None)
-        .await
-        .expect("runs");
-    assert_eq!(finished.status, RunStatus::Cancelled);
+        .load_result(&run_id, "task-c")
+        .expect("load")
+        .expect("saved");
+    assert_eq!(failed.status, TaskStatus::Failed);
+    let failed_cost = failed.estimated_cost_usd.expect("priced");
     assert!(
-        f.store
-            .load_results(&manifest.id)
-            .expect("results")
-            .is_empty()
+        failed_cost > 0.0,
+        "the failed attempt cost money: {failed:?}"
     );
-    assert_eq!(f.model.request_count(), 0);
+
+    let second = MockCompletionModel::from_turns([
+        MockTurn::text("FINAL ANSWER: c").with_usage(usage(10_000))
+    ]);
+    let f2 = evaluator_for(&dir, &server, priced(&second), public_services(limits()));
+    run(&f2, &run_id).await.expect("resumes");
+    assert_eq!(second.request_count(), 1, "only the failed task re-ran");
+
+    let attempts = f2.store.load_attempts(&run_id, "task-c").expect("attempts");
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0].status, TaskStatus::Failed);
+    assert_eq!(attempts[1].status, TaskStatus::Answered);
+    assert_eq!(attempts[1].run_attempt, 2);
+    let results = f2.store.load_results(&run_id).expect("results");
+    let all = f2.store.load_all_attempts(&run_id).expect("all");
+    let summary = summarize_with_attempts(3, Some(20), &results, &all);
+    let effective_only = summarize(3, &results).estimated_cost_usd;
+    assert!(
+        (summary.estimated_cost_usd - (effective_only + failed_cost)).abs() < 1e-9,
+        "spend includes the failed attempt"
+    );
+    assert_eq!(summary.benchmark_coverage, Some(3.0 / 20.0));
+}
+
+/// P2-02: a result that cannot be saved stops the run; it is not reported
+/// as completed, and no further (billable) task starts.
+#[tokio::test]
+async fn a_storage_failure_stops_the_run_and_is_surfaced() {
+    let server = scoring_api().await;
+    let model = MockCompletionModel::from_turns([
+        MockTurn::text("FINAL ANSWER: a"),
+        MockTurn::text("FINAL ANSWER: c"),
+        MockTurn::text("FINAL ANSWER: d"),
+    ]);
+    let f = fixture(&server, &model, limits());
+    let run_id = create(&f, no_attachments());
+    let attempts = f.store.root().join(&run_id).join("attempts");
+    std::fs::remove_dir_all(&attempts).expect("remove");
+    std::fs::write(&attempts, b"not a directory").expect("block");
+
+    let error = run(&f, &run_id)
+        .await
+        .expect_err("storage failure is an error");
+    assert!(matches!(error, EvalError::Storage { .. }), "{error}");
+    assert_eq!(
+        model.request_count(),
+        1,
+        "no new task started after the failure"
+    );
+    let manifest = f.store.load_manifest(&run_id).expect("manifest");
+    assert_eq!(manifest.status, RunStatus::StorageFailed);
+    assert!(manifest.note.is_some());
+
+    // Fix the storage; the run is resumable and redoes the lost task.
+    std::fs::remove_file(&attempts).expect("unblock");
+    std::fs::create_dir_all(&attempts).expect("dir");
+    let manifest = run(&f, &run_id).await.expect("resumes");
+    assert_eq!(manifest.status, RunStatus::Completed);
+    assert_eq!(f.store.load_results(&run_id).expect("results").len(), 3);
 }
 
 #[tokio::test]
-async fn cost_budget_stops_the_run() {
+async fn corrupt_records_are_errors_not_missing_results() {
     let server = scoring_api().await;
-    let usage = Usage::new().input_tokens(100_000).output_tokens(10_000);
-    let turns = vec![
+    let model = MockCompletionModel::from_turns([MockTurn::text("FINAL ANSWER: a")]);
+    let f = fixture(&server, &model, limits());
+    let run_id = create(&f, vec![question("task-a", "q")]);
+    let task = f
+        .store
+        .root()
+        .join(&run_id)
+        .join("tasks")
+        .join("task-a.json");
+    std::fs::write(&task, b"{ truncated").expect("write");
+    let error = run(&f, &run_id).await.expect_err("refused");
+    assert!(
+        matches!(error, EvalError::Store(StoreError::Corrupt { .. })),
+        "{error}"
+    );
+    assert_eq!(
+        model.request_count(),
+        0,
+        "a corrupt result is not silently re-run"
+    );
+}
+
+// ------------------------------------------------------------ cost admission
+
+/// P1-01: concurrent tasks reserve their ceiling before starting.
+#[tokio::test]
+async fn concurrent_tasks_respect_the_run_cost_reservation() {
+    let server = scoring_api().await;
+    let usage = Usage::new().input_tokens(1_000).output_tokens(100);
+    let model = MockCompletionModel::from_turns([
         MockTurn::text("FINAL ANSWER: a").with_usage(usage),
-        MockTurn::text("FINAL ANSWER: b"),
-    ];
+        MockTurn::text("FINAL ANSWER: c").with_usage(usage),
+        MockTurn::text("FINAL ANSWER: d").with_usage(usage),
+    ]);
     let limits = Limits {
-        max_cost_usd_per_run: Some(0.01),
+        concurrency: 2,
+        max_cost_usd_per_task: Some(1.0),
+        max_cost_usd_per_run: Some(1.5),
         ..limits()
     };
-    let f = fixture(&server, turns, limits, true);
-    let manifest = f
-        .store
-        .create("mock", json!({}), questions(), None)
-        .expect("run");
-    let finished = f
-        .evaluator
-        .run(&manifest.id, CancellationToken::new(), None)
-        .await
-        .expect("runs");
-    assert_eq!(finished.status, RunStatus::BudgetExhausted);
-    let results = f.store.load_results(&manifest.id).expect("results");
-    assert_eq!(results.len(), 1);
-    let cost = results[0].estimated_cost_usd.expect("priced");
-    // Sonnet 5.5 list price: $2/M input, $10/M output.
-    assert!((cost - 0.3).abs() < 1e-9, "{cost}");
+    let f = fixture(&server, &model, limits);
+    let f = Fixture {
+        evaluator: Evaluator::new(
+            Arc::new(agent_with(
+                priced(&model),
+                public_services(f.evaluator.agent.limits().clone()),
+                Redactor::default(),
+            )),
+            f.gaia.clone(),
+            f.store.clone(),
+        ),
+        ..f
+    };
+    let run_id = create(&f, no_attachments());
+    let manifest = run(&f, &run_id).await.expect("runs");
+    assert_eq!(manifest.status, RunStatus::BudgetExhausted);
+    assert_eq!(
+        model.request_count(),
+        1,
+        "the second task's $1 ceiling did not fit beside the first"
+    );
+    assert_eq!(f.store.load_results(&run_id).expect("results").len(), 1);
+}
+
+/// P1-01: a resume starts from the spend already recorded.
+#[tokio::test]
+async fn resuming_preserves_previous_spend() {
+    let server = scoring_api().await;
+    // $2/M x 300k + $10/M x 1k = $0.61
+    let usage = Usage::new().input_tokens(300_000).output_tokens(1_000);
+    let model = MockCompletionModel::from_turns([
+        MockTurn::text("FINAL ANSWER: a").with_usage(usage),
+        MockTurn::text("FINAL ANSWER: c").with_usage(usage),
+    ]);
+    let limits = Limits {
+        max_cost_usd_per_task: Some(1.0),
+        max_cost_usd_per_run: Some(1.5),
+        max_tokens_per_task: 1_000_000,
+        ..limits()
+    };
+    let dir = Arc::new(tempfile::tempdir().expect("tempdir"));
+    let f = evaluator_for(
+        &dir,
+        &server,
+        priced(&model),
+        public_services(limits.clone()),
+    );
+    let run_id = create(&f, no_attachments());
+    let manifest = run(&f, &run_id).await.expect("runs");
+    // First task: $0.61 spent; second needs 0.61 + 1.0 > 1.5.
+    assert_eq!(manifest.status, RunStatus::BudgetExhausted);
+    assert_eq!(model.request_count(), 1);
+    let again =
+        MockCompletionModel::from_turns([MockTurn::text("FINAL ANSWER: c").with_usage(usage)]);
+    let resumed = evaluator_for(&dir, &server, priced(&again), public_services(limits));
+    let manifest = run(&resumed, &run_id).await.expect("resumes");
+    assert_eq!(manifest.status, RunStatus::BudgetExhausted);
+    assert_eq!(
+        again.request_count(),
+        0,
+        "the resume knew $0.61 was already spent"
+    );
 }
 
 #[tokio::test]
-async fn submission_payload_only_contains_answered_tasks() {
+async fn unknown_prices_refuse_the_run_under_the_default_policy() {
     let server = scoring_api().await;
-    let turns = vec![
-        MockTurn::text("FINAL ANSWER: alpha"),
-        MockTurn::error("provider down"),
-        MockTurn::text("FINAL ANSWER: gamma"),
-    ];
-    let f = fixture(&server, turns, limits(), false);
-    let manifest = f
-        .store
-        .create(
-            "mock",
-            json!({}),
-            vec![questions()[0].clone(), questions()[2].clone()],
-            None,
-        )
-        .expect("run");
-    f.evaluator
-        .run(&manifest.id, CancellationToken::new(), None)
-        .await
-        .expect("runs");
-    let results = f.store.load_results(&manifest.id).expect("results");
-    let payload =
-        submission::build(&manifest.questions, &results, "victornitu", CODE_URL).expect("valid");
-    assert_eq!(
-        payload.answers.len(),
-        1,
-        "the failed task is omitted: {payload:?}"
+    let model = MockCompletionModel::from_turns([MockTurn::text("FINAL ANSWER: a")]);
+    let f = fixture(
+        &server,
+        &model,
+        Limits {
+            unknown_cost: UnknownCostPolicy::Refuse,
+            max_cost_usd_per_run: Some(5.0),
+            ..limits()
+        },
     );
-    assert_eq!(payload.answers[0].task_id, "task-a");
-    assert!(submission::build(&manifest.questions, &results, "bad name", CODE_URL).is_err());
-    assert!(
-        submission::build(&questions()[1..2], &results, "victornitu", CODE_URL).is_err(),
-        "foreign task ids are refused"
+    let run_id = create(&f, vec![question("task-a", "q")]);
+    let error = run(&f, &run_id).await.expect_err("refused");
+    assert!(matches!(error, EvalError::CostPolicy(_)), "{error}");
+    assert_eq!(model.request_count(), 0);
+    assert_eq!(
+        f.store.load_manifest(&run_id).expect("manifest").status,
+        RunStatus::Created
     );
 }
 
-async fn submit_fixture(response: ResponseTemplate) -> (MockServer, Fixture, String) {
+// ------------------------------------------------------------ experiment identity
+
+#[tokio::test]
+async fn resume_refuses_a_different_model_prompt_or_toolset() {
+    let server = scoring_api().await;
+    let model = MockCompletionModel::from_turns([MockTurn::text("FINAL ANSWER: a")]);
+    let f = fixture(&server, &model, limits());
+    let run_id = create(&f, vec![question("task-a", "q"), question("task-c", "q")]);
+    run(&f, &run_id).await.expect("runs");
+    f.store
+        .update_manifest(&run_id, |manifest| manifest.status = RunStatus::Cancelled)
+        .expect("status");
+
+    // A different model.
+    let other = MockCompletionModel::from_turns([MockTurn::text("FINAL ANSWER: c")]);
+    let different_model = evaluator_for(
+        &f.dir,
+        &server,
+        ModelHandle::custom(other.clone(), "openai/gpt-5.5"),
+        public_services(limits()),
+    );
+    match run(&different_model, &run_id).await {
+        Err(EvalError::IncompatibleExperiment { differences, .. }) => {
+            assert!(differences.contains(&"model".to_owned()), "{differences:?}")
+        }
+        other => panic!("expected refusal, got {other:?}"),
+    }
+
+    // A different tool set (web search enabled).
+    let search = MockServer::start().await;
+    let http = private_http(IntegrityPolicy::default());
+    let with_search = evaluator_for(
+        &f.dir,
+        &server,
+        ModelHandle::custom(other.clone(), SONNET),
+        services(http.clone(), Some(tavily(&search, http)), limits()),
+    );
+    match run(&with_search, &run_id).await {
+        Err(EvalError::IncompatibleExperiment { differences, .. }) => {
+            assert!(differences.contains(&"tools".to_owned()), "{differences:?}")
+        }
+        other => panic!("expected refusal, got {other:?}"),
+    }
+
+    // A different prompt (simulated on the record: the binary's prompts
+    // are constants).
+    f.store
+        .update_manifest(&run_id, |manifest| {
+            let experiment = manifest.experiment.as_mut().expect("recorded");
+            experiment.prompt_sha256 = "0".repeat(64);
+            experiment.fingerprint = "f".repeat(64);
+        })
+        .expect("edit");
+    match run(&f, &run_id).await {
+        Err(EvalError::IncompatibleExperiment { differences, .. }) => {
+            assert_eq!(differences, ["prompts"])
+        }
+        other => panic!("expected refusal, got {other:?}"),
+    }
+    assert_eq!(
+        other.request_count(),
+        0,
+        "nothing ran under a mixed configuration"
+    );
+}
+
+#[tokio::test]
+async fn rotating_a_credential_neither_changes_nor_exposes_the_identity() {
+    let server = scoring_api().await;
+    let search = MockServer::start().await;
+    let model = MockCompletionModel::from_turns([]);
+    let with_key = |key: &str| {
+        let http = private_http(IntegrityPolicy::default());
+        let client = gaia_agent::services::SearchClient::new(
+            gaia_agent::config::SearchConfig {
+                provider: gaia_agent::config::SearchProvider::Tavily,
+                api_key: gaia_agent::config::Secret::new(key),
+            },
+            http.clone(),
+        )
+        .with_base_url(search.uri());
+        let dir = Arc::new(tempfile::tempdir().expect("tempdir"));
+        evaluator_for(
+            &dir,
+            &server,
+            ModelHandle::custom(model.clone(), SONNET),
+            services(http, Some(client), limits()),
+        )
+    };
+    let first = with_key("tvly-synthetic-first-key-1111");
+    let second = with_key("tvly-synthetic-second-key-2222");
+    assert_eq!(
+        first.evaluator.experiment.fingerprint,
+        second.evaluator.experiment.fingerprint
+    );
+    let recorded = serde_json::to_string(&first.evaluator.experiment).expect("json");
+    assert!(!recorded.contains("tvly-synthetic"), "{recorded}");
+}
+
+#[tokio::test]
+async fn a_source_change_needs_explicit_permission_and_is_recorded() {
+    let server = scoring_api().await;
+    let model = MockCompletionModel::from_turns([
+        MockTurn::text("FINAL ANSWER: a"),
+        MockTurn::text("FINAL ANSWER: c"),
+    ]);
+    let mut f = fixture(&server, &model, limits());
+    let run_id = create(&f, vec![question("task-a", "q"), question("task-c", "q")]);
+    run(&f, &run_id).await.expect("runs");
+    f.store
+        .update_manifest(&run_id, |manifest| {
+            manifest
+                .experiment
+                .as_mut()
+                .expect("recorded")
+                .source_commit = "0".repeat(40);
+        })
+        .expect("edit");
+    f.evaluator.allow_source_change = false;
+    assert!(matches!(
+        run(&f, &run_id).await,
+        Err(EvalError::SourceChanged { .. })
+    ));
+    f.evaluator.allow_source_change = true;
+    let manifest = run(&f, &run_id).await.expect("allowed");
+    assert_eq!(manifest.resumes.len(), 1);
+    assert!(manifest.resumes[0].source_change_allowed);
+}
+
+// ------------------------------------------------------------ cancellation
+
+#[tokio::test]
+async fn stop_before_the_run_starts_runs_nothing() {
+    let server = scoring_api().await;
+    let model = MockCompletionModel::from_turns([MockTurn::text("FINAL ANSWER: a")]);
+    let f = fixture(&server, &model, limits());
+    let run_id = create(&f, no_attachments());
+    let control = RunControl::default();
+    control.stop.cancel();
+    let manifest = f.evaluator.run(&run_id, control, None).await.expect("runs");
+    assert_eq!(manifest.status, RunStatus::Cancelled);
+    assert!(f.store.load_results(&run_id).expect("results").is_empty());
+    assert_eq!(model.request_count(), 0);
+}
+
+#[tokio::test]
+async fn stop_between_tasks_lets_the_running_task_finish() {
+    let server = scoring_api().await;
+    let model = MockCompletionModel::from_turns([
+        MockTurn::text("FINAL ANSWER: a"),
+        MockTurn::text("FINAL ANSWER: c"),
+        MockTurn::text("FINAL ANSWER: d"),
+    ]);
+    let f = fixture(&server, &model, limits());
+    let run_id = create(&f, no_attachments());
+    let control = RunControl::default();
+    let stop = control.stop.clone();
+    let sink: ProgressSink = Arc::new(move |event| {
+        if matches!(event, Progress::TaskFinished { .. }) {
+            stop.cancel();
+        }
+    });
+    let manifest = f
+        .evaluator
+        .run(&run_id, control, Some(sink))
+        .await
+        .expect("runs");
+    assert_eq!(manifest.status, RunStatus::Cancelled);
+    let results = f.store.load_results(&run_id).expect("results");
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].status, TaskStatus::Answered);
+    // The rest is resumable.
+    let manifest = run(&f, &run_id).await.expect("resumes");
+    assert_eq!(manifest.status, RunStatus::Completed);
+    assert_eq!(model.request_count(), 3);
+}
+
+/// Abort while model requests are in flight, with two tasks running: both
+/// are saved as cancelled with their requests counted as unknown cost.
+#[tokio::test]
+async fn abort_during_pending_model_requests_saves_both_tasks() {
+    let server = scoring_api().await;
+    let provider = anthropic_server(
+        anthropic_text("FINAL ANSWER: late", 10, 10),
+        Duration::from_secs(10),
+    )
+    .await;
+    let dir = Arc::new(tempfile::tempdir().expect("tempdir"));
+    let f = evaluator_for(
+        &dir,
+        &server,
+        anthropic_at(&provider),
+        public_services(Limits {
+            concurrency: 2,
+            ..limits()
+        }),
+    );
+    let run_id = create(&f, vec![question("task-a", "q"), question("task-c", "q")]);
+    let control = RunControl::default();
+    let abort = control.abort.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        abort.cancel();
+    });
+    let started = Instant::now();
+    let manifest = f.evaluator.run(&run_id, control, None).await.expect("runs");
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(manifest.status, RunStatus::Aborted);
+    let results = f.store.load_results(&run_id).expect("results");
+    assert_eq!(results.len(), 2);
+    for result in &results {
+        assert_eq!(result.status, TaskStatus::Cancelled);
+        assert_eq!(result.accounting.requests_without_usage, 1);
+    }
+    let summary = summarize(2, &results);
+    assert!(
+        !summary.cost_complete,
+        "possibly billed requests make the estimate incomplete"
+    );
+}
+
+/// Abort while a tool is running: the tool call is on record, its result
+/// never arrived, and the task is saved as cancelled.
+#[tokio::test]
+async fn abort_during_a_tool_call_saves_the_partial_trace() {
+    let server = scoring_api().await;
+    let pages = MockServer::start().await;
+    Mock::given(path("/slow"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string("late")
+                .set_delay(Duration::from_secs(10)),
+        )
+        .mount(&pages)
+        .await;
+    let model = MockCompletionModel::from_turns([
+        MockTurn::tool_call(
+            "1",
+            "fetch_url",
+            json!({"url": format!("{}/slow", pages.uri())}),
+        ),
+        MockTurn::text("FINAL ANSWER: never"),
+    ]);
+    let dir = Arc::new(tempfile::tempdir().expect("tempdir"));
+    let f = evaluator_for(
+        &dir,
+        &server,
+        ModelHandle::custom(model.clone(), SONNET),
+        services(private_http(IntegrityPolicy::default()), None, limits()),
+    );
+    let run_id = create(&f, vec![question("task-a", "q")]);
+    let control = RunControl::default();
+    let abort = control.abort.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        abort.cancel();
+    });
+    f.evaluator.run(&run_id, control, None).await.expect("runs");
+    let result = f
+        .store
+        .load_result(&run_id, "task-a")
+        .expect("load")
+        .expect("saved");
+    assert_eq!(result.status, TaskStatus::Cancelled);
+    assert!(
+        result
+            .trace
+            .iter()
+            .any(|event| matches!(event, TraceEvent::ToolCall { name, .. } if name == "fetch_url"))
+    );
+    assert!(
+        !result
+            .trace
+            .iter()
+            .any(|event| matches!(event, TraceEvent::ToolResult { .. }))
+    );
+    assert_eq!(model.request_count(), 1);
+}
+
+// ------------------------------------------------------------ submission
+
+const SCORE: &str = r#"{"username": "victornitu", "score": 5.0, "correct_count": 1, "total_attempted": 1, "message": "ok", "timestamp": "now"}"#;
+
+async fn submittable(response: ResponseTemplate) -> (MockServer, Fixture, String) {
     let server = scoring_api().await;
     Mock::given(method("POST"))
         .and(path("/submit"))
         .respond_with(response)
         .mount(&server)
         .await;
-    let f = fixture(
-        &server,
-        vec![MockTurn::text("FINAL ANSWER: alpha")],
-        limits(),
-        false,
-    );
-    let manifest = f
-        .store
-        .create("mock", json!({}), vec![questions()[0].clone()], None)
-        .expect("run");
-    f.evaluator
-        .run(&manifest.id, CancellationToken::new(), None)
-        .await
-        .expect("runs");
-    (server, f, manifest.id)
+    let model = MockCompletionModel::from_turns([MockTurn::text("FINAL ANSWER: alpha")]);
+    let f = fixture(&server, &model, limits());
+    let run_id = create(&f, vec![questions()[0].clone()]);
+    run(&f, &run_id).await.expect("runs");
+    (server, f, run_id)
 }
 
-fn payload(f: &Fixture, run_id: &str) -> gaia_agent::gaia::Submission {
-    let manifest = f.store.load_manifest(run_id).expect("manifest");
-    let results = f.store.load_results(run_id).expect("results");
-    submission::build(&manifest.questions, &results, "victornitu", CODE_URL).expect("payload")
+fn approve(f: &Fixture, run_id: &str, override_of: Option<u32>) -> Approval {
+    let candidate = submission::prepare(&f.store, run_id, USER, CODE_URL).expect("candidate");
+    Approval {
+        candidate_sha256: candidate.short_digest().to_owned(),
+        typed_username: USER.to_owned(),
+        override_of,
+    }
+}
+
+async fn send(
+    f: &Fixture,
+    run_id: &str,
+    approval: &Approval,
+) -> Result<ScoreResponse, SubmissionError> {
+    submission::submit(&f.store, &f.gaia, run_id, USER, CODE_URL, approval, "test").await
+}
+
+async fn posts(server: &MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|request| request.method.as_str() == "POST")
+        .count()
 }
 
 #[tokio::test]
-async fn successful_submission_is_recorded_and_not_repeated() {
-    let score = json!({"username": "victornitu", "score": 100.0, "correct_count": 1, "total_attempted": 1, "message": "ok", "timestamp": "now"});
-    let (server, f, run_id) = submit_fixture(ResponseTemplate::new(200).set_body_json(score)).await;
-    let response = submission::submit(
-        &f.store,
-        &f.gaia,
-        &run_id,
-        payload(&f, &run_id),
-        "test",
-        false,
-    )
-    .await
-    .expect("submitted");
+async fn the_payload_only_contains_answered_tasks() {
+    let server = scoring_api().await;
+    let model = MockCompletionModel::from_turns([
+        MockTurn::text("FINAL ANSWER: alpha"),
+        MockTurn::error("provider down"),
+    ]);
+    let f = fixture(&server, &model, limits());
+    let run_id = create(&f, vec![questions()[0].clone(), questions()[2].clone()]);
+    run(&f, &run_id).await.expect("runs");
+    let manifest = f.store.load_manifest(&run_id).expect("manifest");
+    let results = f.store.load_results(&run_id).expect("results");
+    let payload = submission::build(&manifest.questions, &results, USER, CODE_URL).expect("valid");
+    assert_eq!(payload.answers.len(), 1);
+    assert_eq!(payload.answers[0].task_id, "task-a");
+    assert!(submission::build(&manifest.questions, &results, "bad name", CODE_URL).is_err());
+    assert!(submission::build(&questions()[1..2], &results, USER, CODE_URL).is_err());
+}
+
+#[tokio::test]
+async fn a_successful_submission_is_recorded_and_not_repeated_without_override() {
+    let (server, f, run_id) =
+        submittable(ResponseTemplate::new(200).set_body_raw(SCORE, "application/json")).await;
+    let response = send(&f, &run_id, &approve(&f, &run_id, None))
+        .await
+        .expect("submitted");
     assert_eq!(response.correct_count, 1);
     let record = f
         .store
@@ -431,57 +802,136 @@ async fn successful_submission_is_recorded_and_not_repeated() {
         .expect("load")
         .expect("record");
     assert_eq!(record.state, SubmissionState::Succeeded);
+    assert_eq!(record.sequence, 1);
+    assert!(record.candidate_sha256.len() == 64);
 
-    let again = submission::submit(
-        &f.store,
-        &f.gaia,
-        &run_id,
-        payload(&f, &run_id),
-        "test",
-        false,
+    let again = send(&f, &run_id, &approve(&f, &run_id, None)).await;
+    assert!(
+        matches!(
+            again,
+            Err(SubmissionError::AlreadySubmitted { sequence: 1, .. })
+        ),
+        "{again:?}"
+    );
+    assert_eq!(posts(&server).await, 1);
+    // The explicit exceptional path, acknowledging attempt 1.
+    send(&f, &run_id, &approve(&f, &run_id, Some(1)))
+        .await
+        .expect("override");
+    assert_eq!(posts(&server).await, 2);
+    let history = f.store.load_submissions(&run_id).expect("history");
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[1].override_of, Some(1));
+}
+
+/// P1-04: many simultaneous submitters (some through a second store
+/// instance, standing in for another process) produce at most one POST.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn simultaneous_submissions_produce_at_most_one_post() {
+    let (server, f, run_id) = submittable(
+        ResponseTemplate::new(200)
+            .set_body_raw(SCORE, "application/json")
+            .set_delay(Duration::from_millis(300)),
     )
     .await;
-    assert!(matches!(
-        again,
-        Err(SubmissionError::AlreadySubmitted { .. })
-    ));
-    let requests = server.received_requests().await.expect("recorded");
-    assert_eq!(
-        requests
-            .iter()
-            .filter(|request| request.url.path() == "/submit")
-            .count(),
-        1
+    let approval = approve(&f, &run_id, None);
+    let mut handles = Vec::new();
+    for index in 0..8 {
+        let store = if index % 2 == 0 {
+            f.store.clone()
+        } else {
+            RunStore::new(f.dir.path())
+        };
+        let (gaia, run_id, approval) = (f.gaia.clone(), run_id.clone(), approval.clone());
+        handles.push(tokio::spawn(async move {
+            submission::submit(&store, &gaia, &run_id, USER, CODE_URL, &approval, "racer").await
+        }));
+    }
+    let mut succeeded = 0;
+    for handle in handles {
+        match handle.await.expect("joins") {
+            Ok(_) => succeeded += 1,
+            Err(
+                SubmissionError::Store(StoreError::Busy(_))
+                | SubmissionError::AlreadySubmitted { .. },
+            ) => {}
+            Err(other) => panic!("unexpected: {other}"),
+        }
+    }
+    assert_eq!(succeeded, 1);
+    assert_eq!(posts(&server).await, 1);
+    assert_eq!(f.store.load_submissions(&run_id).expect("history").len(), 1);
+}
+
+/// Approval is bound to the candidate: if an answer changes after review,
+/// the reviewed digest no longer matches and nothing is sent.
+#[tokio::test]
+async fn a_changed_answer_invalidates_the_approval() {
+    let (server, f, run_id) =
+        submittable(ResponseTemplate::new(200).set_body_raw(SCORE, "application/json")).await;
+    let approval = approve(&f, &run_id, None);
+    let mut result = f
+        .store
+        .load_result(&run_id, "task-a")
+        .expect("load")
+        .expect("saved");
+    result.answer = Some("beta".to_owned());
+    f.store.save_result(&run_id, &result).expect("save");
+    let outcome = send(&f, &run_id, &approval).await;
+    assert!(
+        matches!(outcome, Err(SubmissionError::StaleCandidate { .. })),
+        "{outcome:?}"
     );
-    let body: serde_json::Value = serde_json::from_slice(
-        &requests
-            .iter()
-            .find(|request| request.url.path() == "/submit")
-            .expect("submit")
-            .body,
-    )
-    .expect("json");
-    assert_eq!(body["answers"][0]["submitted_answer"], "alpha");
-    assert_eq!(body["agent_code"], CODE_URL);
+    let short = Approval {
+        candidate_sha256: "abc".to_owned(),
+        ..approve(&f, &run_id, None)
+    };
+    assert!(matches!(
+        send(&f, &run_id, &short).await,
+        Err(SubmissionError::StaleCandidate { .. })
+    ));
+    let wrong_user = Approval {
+        typed_username: "someone-else".to_owned(),
+        ..approve(&f, &run_id, None)
+    };
+    assert!(matches!(
+        send(&f, &run_id, &wrong_user).await,
+        Err(SubmissionError::Invalid(_))
+    ));
+    assert_eq!(posts(&server).await, 0);
 }
 
 #[tokio::test]
-async fn timed_out_submission_is_uncertain_and_blocks_retries() {
-    let slow = ResponseTemplate::new(200).set_delay(Duration::from_secs(3));
-    let (server, f, run_id) = submit_fixture(slow).await;
-    let gaia = f
-        .gaia
-        .clone()
-        .with_submit_timeout(Duration::from_millis(300));
-    let outcome = submission::submit(
-        &f.store,
-        &gaia,
-        &run_id,
-        payload(&f, &run_id),
-        "test",
-        false,
+async fn a_run_cannot_be_submitted_while_it_is_executing() {
+    let (server, f, run_id) =
+        submittable(ResponseTemplate::new(200).set_body_raw(SCORE, "application/json")).await;
+    let approval = approve(&f, &run_id, None);
+    // Another process holds the run (an evaluation in progress).
+    let held = RunStore::new(f.dir.path()).lock_run(&run_id).expect("lock");
+    assert!(matches!(
+        send(&f, &run_id, &approval).await,
+        Err(SubmissionError::Store(StoreError::Busy(_)))
+    ));
+    drop(held);
+    f.store
+        .set_status(&run_id, RunStatus::Running)
+        .expect("status");
+    assert!(matches!(
+        submission::prepare(&f.store, &run_id, USER, CODE_URL),
+        Err(SubmissionError::NotSubmittable { .. })
+    ));
+    assert_eq!(posts(&server).await, 0);
+}
+
+#[tokio::test]
+async fn a_timeout_is_uncertain_and_blocks_automatic_repeats() {
+    let (server, f, run_id) = submittable(
+        ResponseTemplate::new(200)
+            .set_body_raw(SCORE, "application/json")
+            .set_delay(Duration::from_secs(3)),
     )
     .await;
+    let outcome = send(&f, &run_id, &approve(&f, &run_id, None)).await;
     assert!(
         matches!(outcome, Err(SubmissionError::Uncertain(_))),
         "{outcome:?}"
@@ -494,42 +944,101 @@ async fn timed_out_submission_is_uncertain_and_blocks_retries() {
             .state,
         SubmissionState::Uncertain
     );
-    let again = submission::submit(
-        &f.store,
-        &gaia,
-        &run_id,
-        payload(&f, &run_id),
-        "test",
-        false,
-    )
-    .await;
+    let again = send(&f, &run_id, &approve(&f, &run_id, None)).await;
     assert!(matches!(
         again,
         Err(SubmissionError::AlreadySubmitted { .. })
     ));
-    let count = server
-        .received_requests()
-        .await
-        .expect("recorded")
-        .iter()
-        .filter(|request| request.url.path() == "/submit")
-        .count();
-    assert_eq!(count, 1, "no automatic retry");
+    assert_eq!(posts(&server).await, 1);
+    // Resuming the run is refused too: its answers may be on the leaderboard.
+    assert!(matches!(
+        run(&f, &run_id).await,
+        Err(EvalError::AlreadySubmitted(_))
+    ));
 }
 
 #[tokio::test]
-async fn rejected_submission_can_be_retried() {
-    let (_server, f, run_id) = submit_fixture(
-        ResponseTemplate::new(422).set_body_json(json!({"detail": [{"msg": "bad"}]})),
+async fn a_server_error_is_uncertain() {
+    let (_server, f, run_id) = submittable(
+        ResponseTemplate::new(500).set_body_json(json!({"detail": "failed to update dataset"})),
     )
     .await;
+    let outcome = send(&f, &run_id, &approve(&f, &run_id, None)).await;
+    assert!(
+        matches!(outcome, Err(SubmissionError::Uncertain(_))),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        f.store
+            .load_submission(&run_id)
+            .expect("load")
+            .expect("record")
+            .state,
+        SubmissionState::Uncertain
+    );
+}
+
+#[tokio::test]
+async fn a_malformed_success_response_is_uncertain() {
+    let (_server, f, run_id) =
+        submittable(ResponseTemplate::new(200).set_body_string("<html>proxy</html>")).await;
+    let outcome = send(&f, &run_id, &approve(&f, &run_id, None)).await;
+    assert!(
+        matches!(outcome, Err(SubmissionError::Uncertain(_))),
+        "{outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_validation_rejection_is_definitive_and_can_be_corrected() {
+    let (server, f, run_id) =
+        submittable(ResponseTemplate::new(422).set_body_json(json!({"detail": "invalid"}))).await;
+    let outcome = send(&f, &run_id, &approve(&f, &run_id, None)).await;
+    assert!(
+        matches!(outcome, Err(SubmissionError::Rejected(_))),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        f.store
+            .load_submission(&run_id)
+            .expect("load")
+            .expect("record")
+            .state,
+        SubmissionState::Rejected
+    );
+    let again = send(&f, &run_id, &approve(&f, &run_id, None)).await;
+    assert!(
+        matches!(again, Err(SubmissionError::Rejected(_))),
+        "a definitive rejection may be retried: {again:?}"
+    );
+    assert_eq!(posts(&server).await, 2);
+}
+
+#[tokio::test]
+async fn an_unreachable_server_is_not_sent() {
+    let server = scoring_api().await;
+    let model = MockCompletionModel::from_turns([MockTurn::text("FINAL ANSWER: alpha")]);
+    let f = fixture(&server, &model, limits());
+    let run_id = create(&f, vec![questions()[0].clone()]);
+    run(&f, &run_id).await.expect("runs");
+    let closed = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.local_addr().expect("addr").port()
+    };
+    let gaia = GaiaClient::new(
+        format!("http://127.0.0.1:{closed}"),
+        Duration::from_secs(2),
+        1_000,
+    )
+    .expect("client");
     let outcome = submission::submit(
         &f.store,
-        &f.gaia,
+        &gaia,
         &run_id,
-        payload(&f, &run_id),
+        USER,
+        CODE_URL,
+        &approve(&f, &run_id, None),
         "test",
-        false,
     )
     .await;
     assert!(
@@ -542,19 +1051,131 @@ async fn rejected_submission_can_be_retried() {
             .expect("load")
             .expect("record")
             .state,
-        SubmissionState::Failed
+        SubmissionState::NotSent
     );
-    let again = submission::submit(
-        &f.store,
-        &f.gaia,
-        &run_id,
-        payload(&f, &run_id),
-        "test",
-        false,
-    )
-    .await;
+}
+
+/// A Pending record left by a process that died mid-submission blocks any
+/// automatic repeat: its outcome is unknown.
+#[tokio::test]
+async fn a_pending_record_survives_interruption() {
+    let (server, f, run_id) =
+        submittable(ResponseTemplate::new(200).set_body_raw(SCORE, "application/json")).await;
+    let candidate = submission::prepare(&f.store, &run_id, USER, CODE_URL).expect("candidate");
+    f.store
+        .create_submission(
+            &run_id,
+            &SubmissionRecord {
+                sequence: 1,
+                state: SubmissionState::Pending,
+                submitted_by: "crashed".into(),
+                attempted_at: chrono::Utc::now(),
+                completed_at: None,
+                candidate_sha256: candidate.sha256.clone(),
+                payload: candidate.payload.clone(),
+                response: None,
+                error: None,
+                override_of: None,
+            },
+        )
+        .expect("record");
+    let outcome = send(&f, &run_id, &approve(&f, &run_id, None)).await;
     assert!(
-        matches!(again, Err(SubmissionError::Rejected(_))),
-        "a failed submission does not block another attempt"
+        matches!(
+            outcome,
+            Err(SubmissionError::AlreadySubmitted {
+                state: SubmissionState::Pending,
+                ..
+            })
+        ),
+        "{outcome:?}"
     );
+    assert_eq!(posts(&server).await, 0);
+}
+
+// ------------------------------------------------------------ score metrics
+
+fn response(score: f64, correct: u32, attempted: u32) -> ScoreResponse {
+    ScoreResponse {
+        username: USER.into(),
+        score,
+        correct_count: correct,
+        total_attempted: attempted,
+        message: "m".into(),
+        timestamp: "t".into(),
+    }
+}
+
+/// P2-05: the server's figures are shown verbatim; derived ratios use the
+/// question count recorded from `GET /questions`, never a constant.
+#[test]
+fn score_reports_keep_denominators_apart() {
+    // Full submission: 6 of 20.
+    let full = score_report(&response(30.0, 6, 20), 20, Some(20));
+    assert_eq!(full.correct_over_benchmark, Some(0.3));
+    assert_eq!(full.coverage, Some(1.0));
+    assert_eq!(
+        full.score_interpretation.as_deref(),
+        Some("percent of all benchmark questions")
+    );
+    assert!(full.warnings.is_empty());
+
+    // Partial submission where the server divides by the full benchmark.
+    let partial = score_report(&response(10.0, 2, 5), 5, Some(20));
+    assert_eq!(partial.correct_over_benchmark, Some(0.1));
+    assert_eq!(partial.correct_over_attempted, Some(0.4));
+    assert_eq!(partial.coverage, Some(0.25));
+    assert_eq!(
+        partial.score_interpretation.as_deref(),
+        Some("percent of all benchmark questions")
+    );
+
+    // Partial submission where the server divides by attempts.
+    let per_attempt = score_report(&response(40.0, 2, 5), 5, Some(20));
+    assert_eq!(
+        per_attempt.score_interpretation.as_deref(),
+        Some("percent of attempted questions")
+    );
+
+    // A different benchmark size.
+    let larger = score_report(&response(30.0, 15, 50), 50, Some(50));
+    assert_eq!(larger.correct_over_benchmark, Some(0.3));
+
+    // Nothing attempted: no division by zero.
+    let empty = score_report(&response(0.0, 0, 0), 0, Some(20));
+    assert_eq!(empty.correct_over_attempted, None);
+    assert_eq!(empty.coverage, Some(0.0));
+
+    // Unknown benchmark size: no benchmark-relative figures are invented.
+    let unknown = score_report(&response(30.0, 6, 20), 20, None);
+    assert_eq!(unknown.correct_over_benchmark, None);
+    assert_eq!(unknown.coverage, None);
+
+    // Contradictory responses are flagged, not "fixed".
+    let odd = score_report(&response(250.0, 9, 5), 3, Some(20));
+    assert!(
+        odd.warnings
+            .iter()
+            .any(|warning| warning.contains("exceeds"))
+    );
+    assert!(
+        odd.warnings
+            .iter()
+            .any(|warning| warning.contains("more attempts than answers"))
+    );
+    assert!(
+        odd.warnings
+            .iter()
+            .any(|warning| warning.contains("outside 0-100"))
+    );
+    assert!(odd.describe().contains("Server-reported score: 250"));
+}
+
+#[test]
+fn completion_is_not_accuracy_and_missing_results_are_visible() {
+    let results = Vec::new();
+    let summary = summarize_with_attempts(3, Some(20), &results, &results);
+    assert_eq!(summary.finished, 0);
+    assert_eq!(summary.completion_rate, 0.0);
+    assert_eq!(summary.benchmark_coverage, Some(0.0));
 }

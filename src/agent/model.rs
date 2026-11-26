@@ -37,6 +37,17 @@ impl ModelHandle {
     /// the process environment itself; passing the key explicitly keeps one
     /// source of truth (and lets tests guarantee that no real key is used).
     pub fn connect(config: &ModelConfig) -> Result<Self, ModelError> {
+        Self::connect_with(config, None)
+    }
+
+    /// Connect to a mock provider at `base_url` (tests): the real wire
+    /// format, catalog prices and usage, without a real provider.
+    #[doc(hidden)]
+    pub fn connect_at(config: &ModelConfig, base_url: &str) -> Result<Self, ModelError> {
+        Self::connect_with(config, Some(base_url))
+    }
+
+    fn connect_with(config: &ModelConfig, base_url: Option<&str>) -> Result<Self, ModelError> {
         let catalog = Catalog::builtin();
         let spec = catalog
             .resolve(config.reference.as_str())
@@ -57,11 +68,12 @@ impl ModelHandle {
                     .unwrap_or("the vendor's API key variable")
             ),
         })?;
+        let mut options = ConnectOptions::new().api_key(api_key.expose().to_owned());
+        if let Some(base_url) = base_url {
+            options = options.base_url(base_url);
+        }
         let model = catalog
-            .connect_with(
-                config.reference.as_str(),
-                ConnectOptions::new().api_key(api_key.expose().to_owned()),
-            )
+            .connect_with(config.reference.as_str(), options)
             .map_err(|error| ModelError::Connect {
                 reference: config.reference.clone(),
                 reason: error.to_string(),
@@ -88,8 +100,12 @@ impl ModelHandle {
 
     /// Estimated cost in USD at the catalog's list prices, if known.
     pub fn estimate_cost(&self, usage: &Usage) -> Option<f64> {
-        let pricing = self.spec.as_ref()?.pricing.as_ref()?;
-        pricing.cost(usage).map(|cost| cost.total)
+        self.pricing()?.cost(usage).map(|cost| cost.total)
+    }
+
+    /// The catalog's list prices for this model, if known.
+    pub fn pricing(&self) -> Option<&rig::catalog::Pricing> {
+        self.spec.as_ref()?.pricing.as_ref()
     }
 
     pub fn describe_pricing(&self) -> Option<String> {

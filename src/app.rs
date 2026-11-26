@@ -6,9 +6,10 @@ use anyhow::Context;
 
 use crate::agent::{GaiaAgent, ModelHandle};
 use crate::config::Config;
+use crate::eval::experiment::BenchmarkInfo;
 use crate::eval::runner::Evaluator;
-use crate::eval::store::RunStore;
-use crate::gaia::GaiaClient;
+use crate::eval::store::{RunManifest, RunStore};
+use crate::gaia::{GaiaClient, Question};
 use crate::redact::Redactor;
 use crate::sandbox::{PythonSandbox, SandboxLimits};
 use crate::tools::Services;
@@ -64,11 +65,30 @@ impl App {
     }
 
     pub fn evaluator(&self) -> anyhow::Result<Evaluator> {
-        Ok(Evaluator {
-            agent: self.agent()?,
-            gaia: self.gaia.clone(),
-            store: self.store.clone(),
-        })
+        Ok(Evaluator::new(
+            self.agent()?,
+            self.gaia.clone(),
+            self.store.clone(),
+        ))
+    }
+
+    /// Create a run of `selected`, drawn from the full question set
+    /// `benchmark`, under `evaluator`'s experiment identity.
+    pub fn create_run(
+        &self,
+        evaluator: &Evaluator,
+        benchmark: &[Question],
+        selected: Vec<Question>,
+        label: Option<String>,
+    ) -> anyhow::Result<RunManifest> {
+        Ok(self.store.create_with(
+            &self.config.model.reference,
+            self.settings(),
+            selected,
+            label,
+            Some(evaluator.experiment.clone()),
+            Some(BenchmarkInfo::of(benchmark)),
+        )?)
     }
 
     /// Non-secret settings recorded with each run for reproducibility.
@@ -84,6 +104,10 @@ impl App {
             "max_tokens_per_task": limits.max_tokens_per_task,
             "task_timeout_secs": limits.task_timeout.as_secs(),
             "max_cost_usd_per_run": limits.max_cost_usd_per_run,
+            "max_cost_usd_per_task": limits.max_cost_usd_per_task,
+            "max_model_calls": limits.max_model_calls,
+            "unknown_cost": limits.unknown_cost,
+            "service_prices": limits.service_prices,
             "concurrency": limits.concurrency,
             "task_retries": limits.task_retries,
             "tools": self.services.enabled_tools(),

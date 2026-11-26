@@ -6,10 +6,11 @@
 <p><b>{{ status }}</b>{% if running %} — refreshing every 5 s{% endif %} · model {{ manifest.model }}{% if let Some(label) = manifest.label %} · {{ label }}{% endif %} · created {{ manifest.created_at }}</p>
 <div class="actions">
   {% if running %}
-  <form method="post" action="/runs/{{ manifest.id }}/cancel"><input type="hidden" name="csrf" value="{{ layout.csrf }}"><button class="danger">Cancel (running tasks finish)</button></form>
+  <form method="post" action="/runs/{{ manifest.id }}/cancel"><input type="hidden" name="csrf" value="{{ layout.csrf }}"><button>Stop (no new tasks; running tasks finish and are saved)</button></form>
+  <form method="post" action="/runs/{{ manifest.id }}/abort"><input type="hidden" name="csrf" value="{{ layout.csrf }}"><button class="danger">Abort now (interrupts running tasks; requests already sent may still be billed)</button></form>
   {% endif %}
   {% if resumable %}
-  <form method="post" action="/runs/{{ manifest.id }}/resume"><input type="hidden" name="csrf" value="{{ layout.csrf }}"><button>Resume unfinished and failed tasks</button></form>
+  <form method="post" action="/runs/{{ manifest.id }}/resume"><input type="hidden" name="csrf" value="{{ layout.csrf }}"><button>Resume unfinished, failed and cancelled tasks</button></form>
   {% endif %}
   <a class="button" href="/runs/{{ manifest.id }}/export">Export JSON</a>
   {% if !running %}<a class="button primary" href="/runs/{{ manifest.id }}/submit">Review submission →</a>{% endif %}

@@ -69,6 +69,7 @@ impl Wikipedia {
         all.extend_from_slice(params);
         let url = Url::parse_with_params(&base, &all)
             .map_err(|error| ToolError::InvalidArgs(error.to_string()))?;
+        self.pages.record_source(Self::NAME_STR, url.as_str());
         let fetched = self.http.get_url(url, Default::default()).await?;
         let value: serde_json::Value = serde_json::from_slice(&fetched.body).map_err(|error| {
             ToolError::Upstream(format!("unexpected Wikipedia response: {error}"))

@@ -10,7 +10,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use super::{ToolError, schema};
+use std::sync::Arc;
+
+use super::{TaskContext, ToolError, schema};
+use crate::agent::budget::Service;
 use crate::net::SafeHttp;
 use crate::services::VideoAnalyzer;
 
@@ -18,6 +21,7 @@ use crate::services::VideoAnalyzer;
 pub struct YoutubeVideo {
     pub http: SafeHttp,
     pub analyzer: Option<VideoAnalyzer>,
+    pub task: Arc<TaskContext>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -123,10 +127,14 @@ impl Tool for YoutubeVideo {
                 .and_then(|value| value.as_str())
                 .map(str::to_owned)
         };
+        self.task.record_source(Self::NAME_STR, url.as_str());
         let (analysis, note) = match &self.analyzer {
-            Some(analyzer) => match analyzer.ask(&url, &args.question).await {
-                Ok(answer) => (Some(answer), None),
+            Some(analyzer) => match self.task.meter.acquire(Service::Video) {
                 Err(error) => (None, Some(error.to_string())),
+                Ok(()) => match analyzer.ask(&url, &args.question).await {
+                    Ok(answer) => (Some(answer), None),
+                    Err(error) => (None, Some(error.to_string())),
+                },
             },
             None => (
                 None,

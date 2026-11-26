@@ -12,9 +12,16 @@
 //!    between check and connect (DNS rebinding) cannot bypass the filter
 //!    because there is no separate check.
 //! 3. Redirects are followed manually by reqwest's policy hook, re-running
-//!    [`validate_url`] on every hop, with a hop limit.
+//!    [`validate_url`] and the [`IntegrityPolicy`] on every hop, with a hop
+//!    limit.
 //!
 //! Response bodies are streamed and cut off at a byte limit.
+//!
+//! Credential-bearing API calls (search providers) use a *second* client,
+//! [`SafeHttp::api_client`], that follows no redirects at all. reqwest strips
+//! `Authorization` and cookies on a cross-origin redirect, but not custom
+//! headers such as Brave's `X-Subscription-Token`, so following a redirect
+//! could hand the key to another origin (review finding S-03).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
@@ -25,6 +32,8 @@ use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{CONTENT_TYPE, HeaderMap, RETRY_AFTER};
 use thiserror::Error;
 use url::Url;
+
+use crate::integrity::IntegrityPolicy;
 
 pub const USER_AGENT: &str = concat!(
     "gaia-agent/",
@@ -210,54 +219,99 @@ pub struct Fetched {
 #[derive(Clone)]
 pub struct SafeHttp {
     client: reqwest::Client,
+    api: reqwest::Client,
     max_bytes: u64,
     allow_private: bool,
+    policy: Arc<IntegrityPolicy>,
 }
 
 impl SafeHttp {
-    /// The production client: public internet only.
+    /// The production client: public internet only, with the default
+    /// integrity policy.
     pub fn new(timeout: Duration, max_bytes: u64) -> Result<Self, NetError> {
-        Self::build(timeout, max_bytes, false)
+        Self::with_policy(timeout, max_bytes, Arc::new(IntegrityPolicy::default()))
+    }
+
+    pub fn with_policy(
+        timeout: Duration,
+        max_bytes: u64,
+        policy: Arc<IntegrityPolicy>,
+    ) -> Result<Self, NetError> {
+        Self::build(timeout, max_bytes, false, policy)
     }
 
     /// A client that may reach private addresses, for tests against local
-    /// mock servers. Never constructed from configuration.
+    /// mock servers. Never constructed from configuration. The integrity
+    /// policy still applies.
     #[doc(hidden)]
     pub fn allowing_private_networks_for_tests(
         timeout: Duration,
         max_bytes: u64,
     ) -> Result<Self, NetError> {
-        Self::build(timeout, max_bytes, true)
+        Self::build(
+            timeout,
+            max_bytes,
+            true,
+            Arc::new(IntegrityPolicy::default()),
+        )
     }
 
-    fn build(timeout: Duration, max_bytes: u64, allow_private: bool) -> Result<Self, NetError> {
-        let policy = reqwest::redirect::Policy::custom(move |attempt| {
+    #[doc(hidden)]
+    pub fn allowing_private_networks_with_policy_for_tests(
+        timeout: Duration,
+        max_bytes: u64,
+        policy: Arc<IntegrityPolicy>,
+    ) -> Result<Self, NetError> {
+        Self::build(timeout, max_bytes, true, policy)
+    }
+
+    fn build(
+        timeout: Duration,
+        max_bytes: u64,
+        allow_private: bool,
+        policy: Arc<IntegrityPolicy>,
+    ) -> Result<Self, NetError> {
+        let hop_policy = policy.clone();
+        let redirects = reqwest::redirect::Policy::custom(move |attempt| {
             if attempt.previous().len() >= MAX_REDIRECTS {
                 return attempt.error(NetError::Forbidden("too many redirects".to_owned()));
             }
-            match validate_url(attempt.url(), allow_private) {
+            let checked = validate_url(attempt.url(), allow_private).and_then(|()| {
+                hop_policy
+                    .check_url(attempt.url())
+                    .map_err(NetError::Forbidden)
+            });
+            match checked {
                 Ok(()) => attempt.follow(),
                 Err(error) => attempt.error(error),
             }
         });
-        let mut builder = reqwest::Client::builder()
-            .user_agent(USER_AGENT)
-            .timeout(timeout)
-            .connect_timeout(Duration::from_secs(10))
-            .redirect(policy)
-            // A proxy would make the connection decision instead of our resolver.
-            .no_proxy();
-        if !allow_private {
-            builder = builder.dns_resolver(Arc::new(PublicOnlyResolver));
-        }
-        let client = builder
-            .build()
-            .map_err(|error| NetError::Transport(error.to_string()))?;
+        let builder = |redirect: reqwest::redirect::Policy| {
+            let mut builder = reqwest::Client::builder()
+                .user_agent(USER_AGENT)
+                .timeout(timeout)
+                .connect_timeout(Duration::from_secs(10))
+                .redirect(redirect)
+                // A proxy would make the connection decision instead of our resolver.
+                .no_proxy();
+            if !allow_private {
+                builder = builder.dns_resolver(Arc::new(PublicOnlyResolver));
+            }
+            builder
+                .build()
+                .map_err(|error| NetError::Transport(error.to_string()))
+        };
         Ok(Self {
-            client,
+            client: builder(redirects)?,
+            api: builder(reqwest::redirect::Policy::none())?,
             max_bytes,
             allow_private,
+            policy,
         })
+    }
+
+    pub fn policy(&self) -> &IntegrityPolicy {
+        &self.policy
     }
 
     pub fn max_bytes(&self) -> u64 {
@@ -272,6 +326,7 @@ impl SafeHttp {
 
     pub async fn get_url(&self, url: Url, headers: HeaderMap) -> Result<Fetched, NetError> {
         validate_url(&url, self.allow_private)?;
+        self.policy.check_url(&url).map_err(NetError::Forbidden)?;
         let mut attempt = 0;
         loop {
             match self.get_once(url.clone(), headers.clone()).await {
@@ -334,10 +389,11 @@ impl SafeHttp {
         })
     }
 
-    /// The underlying client, for API calls to fixed, trusted hosts (search
-    /// providers, transcription) that still benefit from the resolver.
-    pub fn client(&self) -> &reqwest::Client {
-        &self.client
+    /// A client for credential-bearing API calls to fixed hosts (search
+    /// providers): same resolver and limits, but it follows no redirects, so
+    /// a key in a custom header can never be forwarded to another origin.
+    pub fn api_client(&self) -> &reqwest::Client {
+        &self.api
     }
 }
 
@@ -351,6 +407,7 @@ fn classify(error: &reqwest::Error) -> NetError {
         source = inner.source();
     }
     if message.contains("not allowed")
+        || message.contains("not available to research tools")
         || message.contains("not public")
         || message.contains("too many redirects")
     {

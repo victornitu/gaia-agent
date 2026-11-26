@@ -92,8 +92,12 @@ pub enum GaiaError {
     TooLarge { limit: u64 },
     /// The request may or may not have been processed. Never retried
     /// automatically for submissions.
-    #[error("submission outcome is unknown (timed out or connection lost): {0}")]
+    #[error("submission outcome is unknown: {0}")]
     Uncertain(String),
+    /// The connection was never established, so the server cannot have
+    /// processed the request.
+    #[error("the request was not sent: {0}")]
+    NotSent(String),
 }
 
 impl GaiaError {
@@ -196,9 +200,16 @@ impl GaiaClient {
         Ok((content_type, bytes))
     }
 
-    /// Submit answers. Exactly one HTTP attempt: a timeout is reported as
-    /// [`GaiaError::Uncertain`] rather than retried, because the server may
-    /// already have recorded the submission.
+    /// Submit answers. Exactly one HTTP attempt, never retried, and the
+    /// failure is classified by what it proves:
+    ///
+    /// | Outcome | Error | Could the leaderboard have changed? |
+    /// | --- | --- | --- |
+    /// | connection never established | [`GaiaError::NotSent`] | no |
+    /// | 4xx (validation, unknown task, rate limit) | [`GaiaError::Status`] | no, per the API contract |
+    /// | timeout, connection lost after sending | [`GaiaError::Uncertain`] | maybe |
+    /// | 5xx (the API documents 500 for "failed to update dataset") | [`GaiaError::Uncertain`] | maybe |
+    /// | 2xx with an unreadable body, or 3xx | [`GaiaError::Uncertain`] | maybe |
     pub async fn submit(&self, submission: &Submission) -> Result<ScoreResponse, GaiaError> {
         let response = self
             .client
@@ -208,12 +219,20 @@ impl GaiaClient {
             .send()
             .await
             .map_err(|error| {
-                if error.is_timeout() || error.is_request() && !error.is_connect() {
-                    GaiaError::Uncertain(error.to_string())
+                if error.is_connect() && !error.is_timeout() {
+                    GaiaError::NotSent(error.to_string())
                 } else {
-                    transport(error)
+                    GaiaError::Uncertain(error.to_string())
                 }
             })?;
+        let status = response.status().as_u16();
+        if !(200..300).contains(&status) && !(400..500).contains(&status) {
+            let body = response.text().await.unwrap_or_default();
+            return Err(GaiaError::Uncertain(format!(
+                "HTTP {status}: {}",
+                body.chars().take(300).collect::<String>()
+            )));
+        }
         let response = check_status(response).await?;
         response
             .json::<ScoreResponse>()

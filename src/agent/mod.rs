@@ -13,6 +13,7 @@
 //!   retries), and turns the model's free text into a validated answer.
 
 pub mod answer;
+pub mod budget;
 pub mod governor;
 pub mod model;
 pub mod prompts;
@@ -26,15 +27,16 @@ use rig::completion::{CacheRetention, GenerationOptions, PromptError, Usage};
 use rig::message::ToolChoice;
 use rig::message::{DocumentSourceKind, Image, ImageMediaType, Message, UserContent};
 use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
 
 use crate::attachments::{self, FileKind};
 use crate::config::{Limits, ModelConfig};
 use crate::gaia::{Attachment, Question};
 use crate::redact::Redactor;
 use crate::tools::attachment::LoadedAttachment;
-use crate::tools::text::PageCache;
-use crate::tools::{Services, TaskContext, Toolkit};
-use governor::{Governor, TraceEvent, total_tokens};
+use crate::tools::{Services, Source, TaskContext, Toolkit};
+use budget::{Accounting, CostModel};
+use governor::{FALLBACK_OUTPUT_TOKENS, Governor, TraceEvent, total_tokens};
 pub use model::ModelHandle;
 
 /// How a task ended.
@@ -46,7 +48,7 @@ pub enum TaskStatus {
     /// The run ended (budget, turns, timeout) and the answer came from the
     /// forced-answer fallback.
     AnsweredAfterLimit,
-    /// No answer could be extracted.
+    /// No answer could be extracted, or the answer was quarantined.
     NoAnswer,
     /// The run failed (provider error, configuration problem).
     Failed,
@@ -78,9 +80,10 @@ pub struct TaskResult {
     pub status: TaskStatus,
     /// The validated answer to submit.
     pub answer: Option<String>,
-    /// The answer as the model wrote it, before normalisation.
+    /// The answer as the model wrote it, before normalisation. Withheld
+    /// when the answer was quarantined.
     pub raw_answer: Option<String>,
-    /// The model's final visible message.
+    /// The model's final visible message, redacted.
     pub final_message: Option<String>,
     pub error: Option<String>,
     pub started_at: DateTime<Utc>,
@@ -88,12 +91,47 @@ pub struct TaskResult {
     pub duration_ms: u64,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    /// Known estimated cost (model plus priced secondary services). See
+    /// `accounting.complete` for whether anything is missing from it.
     pub estimated_cost_usd: Option<f64>,
     pub model_calls: u32,
     pub tool_calls: u32,
     pub skipped_tool_calls: u32,
+    /// Conversations started for this task (1 + transient-error retries).
     pub attempts: u32,
+    #[serde(default)]
+    pub accounting: Accounting,
+    /// External sources the tools consulted.
+    #[serde(default)]
+    pub sources: Vec<Source>,
+    /// The run-level attempt number of this record (1 for the first time
+    /// the runner executed the task, 2 after a resume re-ran it, ...).
+    #[serde(default = "first_attempt")]
+    pub run_attempt: u32,
     pub trace: Vec<TraceEvent>,
+}
+
+fn first_attempt() -> u32 {
+    1
+}
+
+/// The execution envelope of one task.
+#[derive(Clone, Debug)]
+pub struct TaskControl {
+    /// Absolute deadline covering attachment preparation, every attempt,
+    /// back-off and the forced answer.
+    pub deadline: Instant,
+    /// Immediate interruption requested by the operator.
+    pub abort: CancellationToken,
+}
+
+impl TaskControl {
+    pub fn new(timeout: Duration) -> Self {
+        Self {
+            deadline: Instant::now() + timeout,
+            abort: CancellationToken::new(),
+        }
+    }
 }
 
 pub struct GaiaAgent {
@@ -109,9 +147,17 @@ enum RunOutcome {
     Limited {
         history: Vec<Message>,
         reason: String,
+        /// The governor stopped the run and already traced why.
+        traced: bool,
     },
     Failed(Box<PromptError>),
     TimedOut,
+    Aborted,
+}
+
+/// Time kept back from research for the forced answer.
+pub fn fallback_time_reserve(task_timeout: Duration) -> Duration {
+    (task_timeout / 5).min(Duration::from_secs(60))
 }
 
 impl GaiaAgent {
@@ -133,112 +179,304 @@ impl GaiaAgent {
         &self.services.limits
     }
 
-    /// Solve one task. Never returns an error: failures are recorded in the
-    /// result so batch evaluation continues.
+    /// The prices known for this agent's configuration.
+    pub fn cost_model(&self) -> CostModel {
+        CostModel::new(self.model.pricing(), self.limits())
+    }
+
+    /// Why this configuration may not spend money, under the unknown-cost
+    /// policy; `None` if it may.
+    pub fn cost_refusal(&self) -> Option<String> {
+        self.cost_model()
+            .refusal(self.limits(), self.services.enabled_services())
+    }
+
+    /// The most one task may cost, for run-level reservations.
+    pub fn task_cost_ceiling(&self) -> Option<f64> {
+        self.cost_model()
+            .task_ceiling(self.limits(), self.model_config.max_output_tokens)
+    }
+
+    /// Solve one task with a fresh deadline of `task_timeout`.
     pub async fn solve(&self, question: &Question, attachment: Option<Attachment>) -> TaskResult {
+        let control = TaskControl::new(self.services.limits.task_timeout);
+        self.solve_with(question, attachment, control).await
+    }
+
+    /// Solve one task within `control`'s envelope. Never returns an error:
+    /// failures are recorded in the result so batch evaluation continues.
+    pub async fn solve_with(
+        &self,
+        question: &Question,
+        attachment: Option<Attachment>,
+        control: TaskControl,
+    ) -> TaskResult {
         let started_at = Utc::now();
         let clock = Instant::now();
-        let loaded = attachment.map(LoadedAttachment::prepare);
+        let limits = &self.services.limits;
+        let governor = Governor::new(
+            limits.clone(),
+            self.model.pricing().cloned(),
+            self.model_config.max_output_tokens,
+            self.redactor.clone(),
+        );
+        let research_deadline = control
+            .deadline
+            .checked_sub(fallback_time_reserve(limits.task_timeout))
+            .unwrap_or(clock);
+
+        if let Some(refusal) = self.cost_refusal() {
+            let task = TaskContext::new(&question.question, None, limits, Some(control.deadline));
+            return self.finish(
+                question,
+                None,
+                &task,
+                &governor,
+                started_at,
+                clock,
+                0,
+                (TaskStatus::Failed, None, Some(refusal)),
+            );
+        }
+
+        // Parsing and copying the attachment is blocking work; it counts
+        // against the task deadline like everything else.
+        let prepared = match attachment {
+            None => Ok(None),
+            Some(attachment) => {
+                let preparing =
+                    tokio::task::spawn_blocking(move || LoadedAttachment::prepare(attachment));
+                match tokio::time::timeout_at(control.deadline.into(), preparing).await {
+                    Ok(Ok(loaded)) => Ok(Some(loaded)),
+                    Ok(Err(error)) => Err(format!("attachment preparation failed: {error}")),
+                    Err(_) => Err("attachment preparation exceeded the task deadline".to_owned()),
+                }
+            }
+        };
+        let loaded = match prepared {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                let task =
+                    TaskContext::new(&question.question, None, limits, Some(control.deadline));
+                return self.finish(
+                    question,
+                    None,
+                    &task,
+                    &governor,
+                    started_at,
+                    clock,
+                    0,
+                    (TaskStatus::Failed, None, Some(error)),
+                );
+            }
+        };
         let attachment_info = loaded.as_ref().map(|loaded| AttachmentInfo {
             file_name: loaded.file_name.clone(),
             kind: loaded.kind,
             size_bytes: loaded.bytes.len(),
             sha256: loaded.sha256.clone(),
         });
-        let task = Arc::new(TaskContext {
-            attachment: loaded,
-            pages: PageCache::default(),
-        });
+        let task = Arc::new(TaskContext::new(
+            &question.question,
+            loaded,
+            limits,
+            Some(control.deadline),
+        ));
 
         let mut attempts = 0;
-        let mut usage = Usage::new();
-        let mut trace = Vec::new();
-        let mut counters = (0u32, 0u32, 0u32);
-        let (status, final_message, error) = loop {
+        let outcome = loop {
             attempts += 1;
-            let governor = Governor::new(self.services.limits.clone(), self.redactor.clone());
-            let outcome = self
-                .run_once(question, task.clone(), governor.clone())
-                .await;
-            let (state_usage, events, calls) = {
-                let state = governor.state();
-                let state = state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                (
-                    state.usage,
-                    state.events.clone(),
-                    (
-                        state.model_calls,
-                        state.tool_calls,
-                        state.skipped_tool_calls,
-                    ),
-                )
+            governor.begin_attempt(attempts);
+            let run = self.run_once(question, task.clone(), governor.clone());
+            let outcome = tokio::select! {
+                () = control.abort.cancelled() => RunOutcome::Aborted,
+                outcome = tokio::time::timeout_at(research_deadline.into(), run) => {
+                    outcome.unwrap_or(RunOutcome::TimedOut)
+                }
             };
-            usage += state_usage;
-            trace.extend(events);
-            counters = (
-                counters.0 + calls.0,
-                counters.1 + calls.1,
-                counters.2 + calls.2,
-            );
-
             match outcome {
                 RunOutcome::Finished(text) => break (TaskStatus::Answered, Some(text), None),
-                RunOutcome::Limited { history, reason } => {
-                    trace.push(TraceEvent::BudgetStop {
-                        at_ms: elapsed_ms(clock),
-                        reason: reason.clone(),
-                    });
-                    let (text, extra) = self.force_answer(history).await;
-                    usage += extra;
-                    counters.0 += 1;
-                    break match text {
-                        Ok(text) => (TaskStatus::AnsweredAfterLimit, Some(text), Some(reason)),
-                        Err(error) => (
-                            TaskStatus::NoAnswer,
-                            None,
-                            Some(format!("{reason}; fallback failed: {error}")),
-                        ),
-                    };
+                RunOutcome::Limited {
+                    history,
+                    reason,
+                    traced,
+                } => {
+                    if !traced {
+                        governor.push(TraceEvent::BudgetStop {
+                            at_ms: governor.at_ms(),
+                            reason: reason.clone(),
+                        });
+                    }
+                    break self.fallback(&governor, &control, history, reason).await;
                 }
                 RunOutcome::TimedOut => {
+                    governor.settle_in_flight("the request was abandoned at the research deadline");
                     let reason = format!(
-                        "task timed out after {:?}",
-                        self.services.limits.task_timeout
+                        "research time ran out (task limit {:?})",
+                        limits.task_timeout
                     );
-                    break (TaskStatus::NoAnswer, None, Some(reason));
+                    governor.push(TraceEvent::BudgetStop {
+                        at_ms: governor.at_ms(),
+                        reason: reason.clone(),
+                    });
+                    let history = governor.with_state(|state| state.snapshot.clone());
+                    match history {
+                        Some(history) => {
+                            break self.fallback(&governor, &control, history, reason).await;
+                        }
+                        None => break (TaskStatus::NoAnswer, None, Some(reason)),
+                    }
+                }
+                RunOutcome::Aborted => {
+                    break self.aborted(&governor);
                 }
                 RunOutcome::Failed(error) => {
-                    let transient = is_transient(&error);
                     let message = self.redactor.redact(&error.to_string());
-                    if transient && attempts <= self.services.limits.task_retries {
-                        tracing::warn!(task_id = %question.task_id, attempt = attempts, error = %message, "transient failure; retrying task");
-                        tokio::time::sleep(Duration::from_secs(5 * u64::from(attempts))).await;
-                        continue;
+                    governor.settle_in_flight(&format!("the request failed: {message}"));
+                    let backoff = Duration::from_secs(5 * u64::from(attempts));
+                    let retryable = is_transient(&error) && attempts <= limits.task_retries;
+                    if !retryable {
+                        break (TaskStatus::Failed, None, Some(message));
                     }
-                    break (TaskStatus::Failed, None, Some(message));
+                    if Instant::now() + backoff >= research_deadline {
+                        break (
+                            TaskStatus::Failed,
+                            None,
+                            Some(format!(
+                                "{message}; no time left before the deadline to retry"
+                            )),
+                        );
+                    }
+                    tracing::warn!(task_id = %question.task_id, attempt = attempts, error = %message, "transient failure; retrying task");
+                    tokio::select! {
+                        () = control.abort.cancelled() => break self.aborted(&governor),
+                        () = tokio::time::sleep(backoff) => continue,
+                    }
                 }
             }
         };
+        self.finish(
+            question,
+            attachment_info,
+            &task,
+            &governor,
+            started_at,
+            clock,
+            attempts,
+            outcome,
+        )
+    }
 
-        let raw_answer = final_message
+    fn aborted(&self, governor: &Governor) -> (TaskStatus, Option<String>, Option<String>) {
+        governor.settle_in_flight("the request was abandoned when the operator aborted the run");
+        governor.push(TraceEvent::Cancelled {
+            at_ms: governor.at_ms(),
+            reason: "aborted by the operator".to_owned(),
+        });
+        (
+            TaskStatus::Cancelled,
+            None,
+            Some("aborted by the operator; requests already sent may still be billed".to_owned()),
+        )
+    }
+
+    /// The forced answer, if the remaining budget allows one.
+    async fn fallback(
+        &self,
+        governor: &Governor,
+        control: &TaskControl,
+        history: Vec<Message>,
+        reason: String,
+    ) -> (TaskStatus, Option<String>, Option<String>) {
+        if let Err(why) = governor.enter_fallback() {
+            return (TaskStatus::NoAnswer, None, Some(format!("{reason}; {why}")));
+        }
+        let run = self.force_answer(history, governor.clone());
+        let outcome = tokio::select! {
+            () = control.abort.cancelled() => return self.aborted(governor),
+            outcome = tokio::time::timeout_at(control.deadline.into(), run) => outcome,
+        };
+        match outcome {
+            Ok(Ok(text)) => (TaskStatus::AnsweredAfterLimit, Some(text), Some(reason)),
+            Ok(Err(error)) => {
+                governor.settle_in_flight("the forced-answer request failed");
+                (
+                    TaskStatus::NoAnswer,
+                    None,
+                    Some(format!("{reason}; fallback failed: {error}")),
+                )
+            }
+            Err(_) => {
+                governor
+                    .settle_in_flight("the forced-answer request was abandoned at the deadline");
+                (
+                    TaskStatus::NoAnswer,
+                    None,
+                    Some(format!(
+                        "{reason}; the forced answer did not finish before the deadline"
+                    )),
+                )
+            }
+        }
+    }
+
+    /// Turn the outcome and the governor's records into a result.
+    #[allow(clippy::too_many_arguments)]
+    fn finish(
+        &self,
+        question: &Question,
+        attachment: Option<AttachmentInfo>,
+        task: &TaskContext,
+        governor: &Governor,
+        started_at: DateTime<Utc>,
+        clock: Instant,
+        attempts: u32,
+        (status, final_message, mut error): (TaskStatus, Option<String>, Option<String>),
+    ) -> TaskResult {
+        let mut raw_answer = final_message
             .as_deref()
             .and_then(answer::extract_final_answer);
-        let answer = raw_answer
+        let mut answer = raw_answer
             .as_deref()
             .map(answer::normalize)
             .filter(|answer| !answer.is_empty());
+        // An answer that contains a credential is never rewritten into
+        // something else and submitted: it is withheld.
+        if raw_answer
+            .as_deref()
+            .is_some_and(|raw| self.redactor.contains_protected(raw))
+        {
+            raw_answer = None;
+            answer = None;
+            error = Some("the answer was quarantined: it contains a protected value".to_owned());
+        }
         let status = if status.has_answer() && answer.is_none() {
             TaskStatus::NoAnswer
         } else {
             status
         };
-
+        let cost_model = self.cost_model();
+        let state = governor.state();
+        let state = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let service_calls = task.meter.calls();
+        let model_cost_usd = self.model.pricing().and(state.model_cost_usd);
+        let service_cost_usd = budget::service_cost(&cost_model, service_calls);
+        let accounting = Accounting {
+            model_requests: state.model_requests,
+            requests_without_usage: state.requests_without_usage,
+            service_calls,
+            model_cost_usd,
+            service_cost_usd,
+            complete: state.requests_without_usage == 0
+                && model_cost_usd.is_some()
+                && service_cost_usd.is_some(),
+        };
         TaskResult {
             task_id: question.task_id.clone(),
             question: question.question.clone(),
-            attachment: attachment_info,
+            attachment,
             model: self.model.reference.clone(),
             status,
             answer,
@@ -248,14 +486,17 @@ impl GaiaAgent {
             started_at,
             finished_at: Utc::now(),
             duration_ms: elapsed_ms(clock),
-            input_tokens: usage.input_tokens.unwrap_or(0),
-            output_tokens: usage.output_tokens.unwrap_or(0),
-            estimated_cost_usd: self.model.estimate_cost(&usage),
-            model_calls: counters.0,
-            tool_calls: counters.1,
-            skipped_tool_calls: counters.2,
+            input_tokens: state.usage.input_tokens.unwrap_or(0),
+            output_tokens: state.usage.output_tokens.unwrap_or(0),
+            estimated_cost_usd: model_cost_usd.map(|cost| cost + service_cost_usd.unwrap_or(0.0)),
+            model_calls: state.model_calls,
+            tool_calls: state.tool_calls,
+            skipped_tool_calls: state.skipped_tool_calls,
             attempts,
-            trace,
+            accounting,
+            sources: task.sources(),
+            run_attempt: 1,
+            trace: state.events.clone(),
         }
     }
 
@@ -307,6 +548,7 @@ impl GaiaAgent {
         options
     }
 
+    /// One conversation. Deadlines and abort are applied by the caller.
     async fn run_once(
         &self,
         question: &Question,
@@ -319,54 +561,60 @@ impl GaiaAgent {
             .prompt(prompt)
             .max_turns(self.services.limits.max_turns)
             .options(self.generation_options());
-        match tokio::time::timeout(self.services.limits.task_timeout, run).await {
-            Err(_) => RunOutcome::TimedOut,
-            Ok(Ok(response)) => RunOutcome::Finished(response.output()),
-            Ok(Err(PromptError::MaxTurns {
+        match run.await {
+            Ok(response) => RunOutcome::Finished(response.output()),
+            Err(PromptError::MaxTurns {
                 chat_history,
                 max_turns,
                 ..
-            })) => RunOutcome::Limited {
+            }) => RunOutcome::Limited {
                 history: chat_history,
                 reason: format!("reached the limit of {max_turns} turns"),
+                traced: false,
             },
-            Ok(Err(PromptError::Cancelled {
+            Err(PromptError::Cancelled {
                 chat_history,
                 reason,
-            })) => RunOutcome::Limited {
+            }) => RunOutcome::Limited {
                 history: chat_history,
                 reason,
+                traced: true,
             },
-            Ok(Err(error)) => RunOutcome::Failed(Box::new(error)),
+            Err(error) => RunOutcome::Failed(Box::new(error)),
         }
     }
 
     /// One tool-free model call asking for the best answer from the evidence
-    /// already in the conversation.
-    async fn force_answer(&self, history: Vec<Message>) -> (Result<String, String>, Usage) {
+    /// already in the conversation. Governed by the same task budget.
+    async fn force_answer(
+        &self,
+        history: Vec<Message>,
+        governor: Governor,
+    ) -> Result<String, String> {
         let agent = rig::AgentBuilder::new(self.model.model.clone())
             .preamble(prompts::PREAMBLE)
-            .max_tokens(self.model_config.max_output_tokens.min(2_048))
+            .max_tokens(FALLBACK_OUTPUT_TOKENS.min(self.model_config.max_output_tokens))
+            .add_hook(governor)
             .build();
-        let run = agent
+        agent
             .prompt(prompts::FORCE_ANSWER)
             .history(history)
             .max_turns(1)
-            .tool_choice(ToolChoice::None);
-        match tokio::time::timeout(Duration::from_secs(120), run).await {
-            Ok(Ok(response)) => {
-                let usage = response.usage();
-                (Ok(response.output()), usage)
-            }
-            Ok(Err(error)) => (Err(self.redactor.redact(&error.to_string())), Usage::new()),
-            Err(_) => (Err("forced-answer call timed out".to_owned()), Usage::new()),
-        }
+            .tool_choice(ToolChoice::None)
+            .await
+            .map(|response| response.output())
+            .map_err(|error| self.redactor.redact(&error.to_string()))
     }
 }
 
+/// Whether a failed attempt may succeed if repeated. Rig 0.47 reports most
+/// provider failures as a relayed [`PromptError::Report`]; an earlier
+/// version of this function only looked at `Provider`, so transient errors
+/// were never retried (found while verifying review finding P1-01).
 fn is_transient(error: &PromptError) -> bool {
     match error {
         PromptError::Provider(provider) => provider.is_retryable(),
+        PromptError::Report(report) => report.is_retryable(),
         _ => false,
     }
 }

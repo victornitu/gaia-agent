@@ -9,7 +9,9 @@
     <tr><td>Username</td><td><b>{{ username }}</b> (your verified Hugging Face identity)</td></tr>
     <tr><td>Agent code</td><td><a href="{{ agent_code }}" rel="noopener noreferrer">{{ agent_code }}</a></td></tr>
     <tr><td>Answers</td><td>{{ answers.len() }} answered, {{ unanswered }} without an answer (omitted)</td></tr>
-    {% if let Some(existing) = existing %}<tr><td>Previous attempt</td><td class="warn">{{ existing }}</td></tr>{% endif %}
+    <tr><td>Experiment</td><td>{{ experiment }}</td></tr>
+    {% if !candidate.is_empty() %}<tr><td>Candidate</td><td><code>{{ candidate_short }}</code> — your approval applies to exactly this set of answers; if the run changes, it is refused</td></tr>{% endif %}
+    {% for line in history %}<tr><td>Previous attempt</td><td class="warn">{{ line }}</td></tr>{% endfor %}
   </table>
 </div>
 {% if let Some(problem) = problem %}
@@ -21,9 +23,13 @@
 </table>
 <form method="post" action="/runs/{{ run_id }}/submit" class="card stack">
   <input type="hidden" name="csrf" value="{{ layout.csrf }}">
-  <label><input type="checkbox" name="acknowledge" value="yes"> I understand this sends these answers to the course scoring API and updates the public leaderboard.</label>
+  <input type="hidden" name="candidate" value="{{ candidate }}">
+  <label><input type="checkbox" name="acknowledge" value="yes"> I understand this sends exactly these answers (candidate <code>{{ candidate_short }}</code>) to the course scoring API once, and updates the public leaderboard.</label>
   <label>Type the username to confirm <input type="text" name="confirm_username" autocomplete="off" required></label>
-  {% if existing.is_some() %}<label><input type="checkbox" name="force_resubmit" value="yes"> Submit again despite the previous attempt</label>{% endif %}
+  {% if let Some((sequence, warning)) = previous %}
+  <p class="bad">{{ warning }}</p>
+  <label><input type="checkbox" name="override_of" value="{{ sequence }}"> I have checked the leaderboard and want to submit again despite attempt {{ sequence }}</label>
+  {% endif %}
   <button class="primary">Submit to the scoring API</button>
 </form>
 {% endif %}

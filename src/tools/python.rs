@@ -68,7 +68,7 @@ impl Tool for RunPython {
             .and_then(|attachment| attachment.sandbox_path());
         let mut outcome = self
             .sandbox
-            .run(&args.code, data_dir)
+            .run_until(&args.code, data_dir, self.task.deadline)
             .await
             .map_err(|error| ToolError::Unavailable(error.to_string()))?;
         outcome.stdout = truncate(&outcome.stdout, self.max_chars);

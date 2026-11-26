@@ -10,7 +10,6 @@ use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::{Form, Json};
 use serde::Deserialize;
-use tokio_util::sync::CancellationToken;
 use tower_sessions::Session;
 
 use super::auth::{self, User};
@@ -18,9 +17,9 @@ use super::{AppError, Job, JobProgress, SharedState, index_questions};
 use crate::agent::governor::TraceEvent;
 use crate::agent::{TaskResult, TaskStatus};
 use crate::config::AuthMode;
-use crate::eval::runner::{Progress, ProgressSink};
-use crate::eval::store::{RunManifest, RunStatus};
-use crate::eval::{submission, summarize};
+use crate::eval::runner::{Progress, ProgressSink, RunControl};
+use crate::eval::store::{RunManifest, RunStatus, SubmissionState};
+use crate::eval::{score_report, submission, summarize_with_attempts};
 use crate::gaia::Question;
 
 /// Values every page needs.
@@ -427,12 +426,11 @@ async fn start_job(
     label: Option<String>,
 ) -> Result<String, AppError> {
     let evaluator = state.evaluator().await?;
-    let manifest = state.app.store.create(
-        &state.app.config.model.reference,
-        state.app.settings(),
-        questions,
-        label,
-    )?;
+    let benchmark = state.questions().await?;
+    let manifest = state
+        .app
+        .create_run(&evaluator, &benchmark, questions, label)
+        .map_err(|error| AppError::Internal(format!("{error:#}")))?;
     spawn_job(state, evaluator, manifest.id.clone())?;
     Ok(manifest.id)
 }
@@ -458,7 +456,12 @@ fn spawn_job(
             job.run_id
         )));
     }
-    let cancel = CancellationToken::new();
+    if state.app.store.is_locked(&run_id)? {
+        return Err(AppError::Conflict(format!(
+            "run {run_id} is being executed or submitted by another process"
+        )));
+    }
+    let control = RunControl::default();
     let progress = Arc::new(Mutex::new(JobProgress::default()));
     let sink_progress = progress.clone();
     let sink: ProgressSink = Arc::new(move |event| {
@@ -482,12 +485,15 @@ fn spawn_job(
     });
     *slot = Some(Job {
         run_id: run_id.clone(),
-        cancel: cancel.clone(),
+        control: control.clone(),
         progress: progress.clone(),
     });
     tokio::spawn(async move {
-        if let Err(error) = evaluator.run(&run_id, cancel, Some(sink)).await {
+        if let Err(error) = evaluator.run(&run_id, control, Some(sink)).await {
             tracing::error!(%error, %run_id, "evaluation failed");
+            if let Ok(mut progress) = progress.lock() {
+                progress.error = Some(error.to_string());
+            }
         }
         if let Ok(mut progress) = progress.lock() {
             progress.done = true;
@@ -572,30 +578,48 @@ pub async fn run(
         .map(|question| (question.task_id.clone(), shorten(&question.question, 140)))
         .collect();
     let active = state.active_run().is_some_and(|(id, _)| id == run_id);
-    let summary = summarize(manifest.questions.len(), &results);
-    let summary_lines = vec![
+    let attempts = store.load_all_attempts(&run_id)?;
+    let summary = summarize_with_attempts(
+        manifest.questions.len(),
+        manifest
+            .benchmark
+            .as_ref()
+            .map(|benchmark| benchmark.question_count),
+        &results,
+        &attempts,
+    );
+    let mut summary_lines = vec![
         format!(
-            "{} of {} finished — {} answered, {} answered after a limit, {} without answer, {} failed",
+            "{} of {} selected questions finished — {} answered, {} answered after a limit, {} without answer, {} failed, {} cancelled",
             summary.finished,
             summary.total_questions,
             summary.answered,
             summary.answered_after_limit,
             summary.no_answer,
-            summary.failed
+            summary.failed,
+            summary.cancelled
         ),
         format!(
-            "Completion rate {:.0}% (completion is not accuracy)",
-            summary.completion_rate * 100.0
+            "Answered {:.0}% of the selected questions{} (an answer is not necessarily correct)",
+            summary.completion_rate * 100.0,
+            summary
+                .benchmark_coverage
+                .map(|coverage| format!(", {:.0}% of the benchmark", coverage * 100.0))
+                .unwrap_or_default()
         ),
         format!(
-            "{} input / {} output tokens; estimated ${:.4}{}",
+            "All {} attempts: {} input / {} output tokens; estimated ${:.4}{}",
+            attempts.len(),
             summary.input_tokens,
             summary.output_tokens,
             summary.estimated_cost_usd,
             if summary.cost_complete {
-                ""
+                String::new()
             } else {
-                " (incomplete)"
+                format!(
+                    " (incomplete: {} request(s) without usage or unpriced services)",
+                    summary.requests_without_usage
+                )
             }
         ),
         format!(
@@ -611,41 +635,49 @@ pub async fn run(
         .iter()
         .map(|(tool, (calls, failures))| format!("{tool}: {calls} calls, {failures} failed"))
         .collect();
+    if let Some(note) = &manifest.note {
+        summary_lines.push(format!("Note: {note}"));
+    }
+    if let Some(experiment) = &manifest.experiment {
+        summary_lines.push(format!(
+            "Experiment {} · source {} (dirty: {}) · Rig {}{}",
+            &experiment.fingerprint[..12],
+            &experiment.source_commit[..experiment.source_commit.len().min(12)],
+            experiment.source_dirty,
+            experiment.rig_version,
+            if manifest.resumes.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " · resumed {} time(s) with a source change",
+                    manifest.resumes.len()
+                )
+            }
+        ));
+    }
+    let benchmark_questions = manifest
+        .benchmark
+        .as_ref()
+        .map(|benchmark| benchmark.question_count);
     let submission = store
         .load_submission(&run_id)?
-        .map(|record| match record.response {
-            Some(response) => format!(
-                "{:?}: {:.0}% ({} of {} correct) — {}",
-                record.state,
-                response.score,
-                response.correct_count,
-                response.total_attempted,
-                response.message
-            ),
-            None => format!(
-                "{:?}{}",
-                record.state,
-                record
-                    .error
-                    .map(|error| format!(": {error}"))
-                    .unwrap_or_default()
-            ),
-        });
+        .map(|record| describe_submission(&record, benchmark_questions));
     render(RunPage {
         layout,
         status: format!("{:?}", manifest.status),
         resumable: !active
-            && matches!(
+            && (matches!(
                 manifest.status,
                 RunStatus::Cancelled
+                    | RunStatus::Aborted
                     | RunStatus::Interrupted
                     | RunStatus::BudgetExhausted
+                    | RunStatus::Incomplete
+                    | RunStatus::StorageFailed
                     | RunStatus::Created
-            )
-            || (!active
-                && results
-                    .iter()
-                    .any(|result| result.status == TaskStatus::Failed)),
+            ) || results
+                .iter()
+                .any(|result| matches!(result.status, TaskStatus::Failed | TaskStatus::Cancelled))),
         manifest,
         rows,
         pending,
@@ -656,6 +688,32 @@ pub async fn run(
     })
 }
 
+fn describe_submission(
+    record: &crate::eval::store::SubmissionRecord,
+    benchmark_questions: Option<usize>,
+) -> String {
+    match &record.response {
+        Some(response) => format!(
+            "attempt {} {:?}. {} Server message: {}",
+            record.sequence,
+            record.state,
+            score_report(response, record.payload.answers.len(), benchmark_questions).describe(),
+            response.message
+        ),
+        None => format!(
+            "attempt {} {:?}{}",
+            record.sequence,
+            record.state,
+            record
+                .error
+                .as_ref()
+                .map(|error| format!(": {error}"))
+                .unwrap_or_default()
+        ),
+    }
+}
+
+/// Graceful stop: no new tasks; running tasks finish and are saved.
 pub async fn cancel_run(
     State(state): State<SharedState>,
     session: Session,
@@ -667,7 +725,25 @@ pub async fn cancel_run(
         && let Some(job) = job.as_ref()
         && job.run_id == run_id
     {
-        job.cancel.cancel();
+        job.control.stop.cancel();
+    }
+    Ok(Redirect::to(&format!("/runs/{run_id}")))
+}
+
+/// Immediate interruption of running tasks.
+pub async fn abort_run(
+    State(state): State<SharedState>,
+    session: Session,
+    Path(run_id): Path<String>,
+    Form(form): Form<CsrfForm>,
+) -> Result<Redirect, AppError> {
+    require_admin(&state, &session, Some(&form.csrf)).await?;
+    if let Ok(job) = state.job.lock()
+        && let Some(job) = job.as_ref()
+        && job.run_id == run_id
+    {
+        job.control.stop.cancel();
+        job.control.abort.cancel();
     }
     Ok(Redirect::to(&format!("/runs/{run_id}")))
 }
@@ -693,11 +769,18 @@ pub async fn export_run(
     require_admin(&state, &session, None).await?;
     let manifest = state.app.store.load_manifest(&run_id)?;
     let results = state.app.store.load_results(&run_id)?;
+    let attempts = state.app.store.load_all_attempts(&run_id)?;
     let body = serde_json::json!({
         "manifest": manifest,
-        "summary": summarize(manifest.questions.len(), &results),
+        "summary": summarize_with_attempts(
+            manifest.questions.len(),
+            manifest.benchmark.as_ref().map(|benchmark| benchmark.question_count),
+            &results,
+            &attempts,
+        ),
         "results": results,
-        "submission": state.app.store.load_submission(&run_id)?,
+        "attempts": attempts,
+        "submissions": state.app.store.load_submissions(&run_id)?,
     });
     let disposition = format!("attachment; filename=\"gaia-run-{run_id}.json\"");
     Ok(([(header::CONTENT_DISPOSITION, disposition)], Json(body)).into_response())
@@ -813,6 +896,19 @@ pub async fn task(
                 title: "■ Run stopped".to_owned(),
                 body: reason.clone(),
             },
+            other => {
+                let (title, body) = other.describe();
+                TraceRow {
+                    at: seconds(other.at_ms()),
+                    kind: "note",
+                    css: match other {
+                        TraceEvent::AttemptStarted { .. } => "model",
+                        _ => "error",
+                    },
+                    title,
+                    body,
+                }
+            }
         })
         .collect();
     let stats = vec![
@@ -893,7 +989,12 @@ struct SubmitPage {
     answers: Vec<(String, String, String)>,
     unanswered: usize,
     problem: Option<String>,
-    existing: Option<String>,
+    candidate: String,
+    candidate_short: String,
+    experiment: String,
+    /// The latest previous attempt, when it may have been recorded.
+    previous: Option<(u32, String)>,
+    history: Vec<String>,
     result: Option<String>,
 }
 
@@ -931,41 +1032,77 @@ fn review_page(
 ) -> Result<Html<String>, AppError> {
     let store = &state.app.store;
     let manifest = store.load_manifest(run_id)?;
-    let results = store.load_results(run_id)?;
     let (username, agent_code) = submission_identity(state, user);
     let questions = index_questions(&manifest.questions);
-    let (answers, problem) = match agent_code
-        .as_deref()
-        .map(|code| submission::build(&manifest.questions, &results, &username, code))
-    {
-        Some(Ok(payload)) => (
-            payload
+    let prepared = match agent_code.as_deref() {
+        Some(code) => {
+            submission::prepare(store, run_id, &username, code).map_err(|error| error.to_string())
+        }
+        None => Err("AGENT_CODE_URL is not configured".to_owned()),
+    };
+    let (answers, candidate, problem) = match prepared {
+        Ok(candidate) => (
+            candidate
+                .payload
                 .answers
-                .into_iter()
+                .iter()
                 .map(|answer| {
                     let question = questions
                         .get(answer.task_id.as_str())
                         .map(|question| shorten(&question.question, 120))
                         .unwrap_or_default();
-                    (answer.task_id, question, answer.submitted_answer)
+                    (
+                        answer.task_id.clone(),
+                        question,
+                        answer.submitted_answer.clone(),
+                    )
                 })
                 .collect::<Vec<_>>(),
+            Some(candidate),
             None,
         ),
-        Some(Err(error)) => (Vec::new(), Some(error.to_string())),
-        None => (
-            Vec::new(),
-            Some("AGENT_CODE_URL is not configured".to_owned()),
-        ),
+        Err(error) => (Vec::new(), None, Some(error)),
     };
-    let existing = store.load_submission(run_id)?.map(|record| {
-        format!(
-            "{:?} at {} by {}",
-            record.state,
-            record.attempted_at.to_rfc3339(),
-            record.submitted_by
-        )
-    });
+    if let Some(candidate) = &candidate {
+        store.save_preview(run_id, candidate)?;
+    }
+    let records = store.load_submissions(run_id)?;
+    let benchmark_questions = manifest
+        .benchmark
+        .as_ref()
+        .map(|benchmark| benchmark.question_count);
+    let history = records
+        .iter()
+        .map(|record| {
+            format!(
+                "{} by {} at {}",
+                describe_submission(record, benchmark_questions),
+                record.submitted_by,
+                record.attempted_at.to_rfc3339()
+            )
+        })
+        .collect();
+    let previous = records
+        .last()
+        .filter(|record| !record.state.is_definitely_unrecorded())
+        .map(|record| {
+            let risk = match record.state {
+                SubmissionState::Succeeded => {
+                    "it succeeded; the API does not document how a repeat affects the leaderboard"
+                }
+                SubmissionState::Pending => {
+                    "the process stopped while it was being sent; it may have been recorded"
+                }
+                _ => "its outcome is unknown; it may have been recorded",
+            };
+            (
+                record.sequence,
+                format!(
+                    "Attempt {} is {:?}: {risk}. Check the leaderboard first.",
+                    record.sequence, record.state
+                ),
+            )
+        });
     render(SubmitPage {
         layout,
         run_id: run_id.to_owned(),
@@ -974,7 +1111,28 @@ fn review_page(
         agent_code: agent_code.unwrap_or_default(),
         answers,
         problem,
-        existing,
+        candidate_short: candidate
+            .as_ref()
+            .map(|candidate| candidate.short_digest().to_owned())
+            .unwrap_or_default(),
+        candidate: candidate
+            .as_ref()
+            .map(|candidate| candidate.sha256.clone())
+            .unwrap_or_default(),
+        experiment: manifest
+            .experiment
+            .as_ref()
+            .map(|experiment| {
+                format!(
+                    "{} · {} · source {}",
+                    &experiment.fingerprint[..12],
+                    experiment.model,
+                    &experiment.source_commit[..experiment.source_commit.len().min(12)]
+                )
+            })
+            .unwrap_or_else(|| "not recorded".to_owned()),
+        previous,
+        history,
         result,
     })
 }
@@ -982,11 +1140,16 @@ fn review_page(
 #[derive(Deserialize)]
 pub struct SubmitForm {
     csrf: String,
+    /// Missing means "no reviewed candidate", which is refused after the
+    /// authorisation checks rather than before them.
+    #[serde(default)]
+    candidate: String,
     confirm_username: String,
     #[serde(default)]
     acknowledge: Option<String>,
+    /// The previous attempt the operator explicitly acknowledges.
     #[serde(default)]
-    force_resubmit: Option<String>,
+    override_of: Option<u32>,
 }
 
 pub async fn submit(
@@ -1010,26 +1173,44 @@ pub async fn submit(
     }
     let agent_code = agent_code
         .ok_or_else(|| AppError::BadRequest("AGENT_CODE_URL is not configured".to_owned()))?;
-    let store = &state.app.store;
-    let manifest = store.load_manifest(&run_id)?;
-    let results = store.load_results(&run_id)?;
-    let payload = submission::build(&manifest.questions, &results, &username, &agent_code)
-        .map_err(|error| AppError::BadRequest(error.to_string()))?;
-    tracing::info!(%run_id, operator = %user.username, answers = payload.answers.len(), "submitting to the scoring API");
+    let approval = submission::Approval {
+        candidate_sha256: form.candidate.clone(),
+        typed_username: form.confirm_username.clone(),
+        override_of: form.override_of,
+    };
+    tracing::info!(%run_id, operator = %user.username, "submitting to the scoring API");
+    let manifest = state.app.store.load_manifest(&run_id)?;
     let outcome = submission::submit(
-        store,
+        &state.app.store,
         &state.app.gaia,
         &run_id,
-        payload,
+        &username,
+        &agent_code,
+        &approval,
         &format!("web:{}", user.username),
-        form.force_resubmit.is_some(),
     )
     .await;
     let message = match outcome {
-        Ok(response) => format!(
-            "Official score: {:.0}% ({} of {} correct). {}",
-            response.score, response.correct_count, response.total_attempted, response.message
-        ),
+        Ok(response) => {
+            let submitted = state
+                .app
+                .store
+                .load_submission(&run_id)?
+                .map_or(0, |record| record.payload.answers.len());
+            format!(
+                "{} Server message: {}",
+                score_report(
+                    &response,
+                    submitted,
+                    manifest
+                        .benchmark
+                        .as_ref()
+                        .map(|benchmark| benchmark.question_count)
+                )
+                .describe(),
+                response.message
+            )
+        }
         Err(error) => format!("Submission not completed: {error}"),
     };
     review_page(&state, layout, &user, &run_id, Some(message))

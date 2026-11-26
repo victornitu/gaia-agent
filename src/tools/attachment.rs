@@ -12,6 +12,7 @@ use tokio::sync::OnceCell;
 use super::text::{CachedPage, PageView};
 use super::web::image_output;
 use super::{TaskContext, ToolError, schema};
+use crate::agent::budget::{Service, ServiceMeter};
 use crate::attachments::{self, FileKind};
 use crate::gaia::Attachment;
 use crate::services::Transcriber;
@@ -67,16 +68,20 @@ impl LoadedAttachment {
     pub async fn text(
         &self,
         transcriber: Option<&Transcriber>,
+        meter: &ServiceMeter,
     ) -> Result<Arc<CachedPage>, ToolError> {
         let result = self
             .text
             .get_or_init(|| async {
                 let text = match self.kind {
                     FileKind::Audio => match transcriber {
-                        Some(transcriber) => transcriber
-                            .transcribe(self.bytes.to_vec(), &self.file_name)
-                            .await
-                            .map_err(|error| error.to_string()),
+                        Some(transcriber) => match meter.acquire(Service::Transcription) {
+                            Err(error) => Err(error.to_string()),
+                            Ok(()) => transcriber
+                                .transcribe(self.bytes.to_vec(), &self.file_name)
+                                .await
+                                .map_err(|error| error.to_string()),
+                        },
                         None => Err("audio transcription is not configured (set OPENAI_API_KEY or GROQ_API_KEY)".to_owned()),
                     },
                     kind => attachments::extract_text(kind, self.bytes.clone()).await.map_err(|error| error.to_string()),
@@ -108,6 +113,7 @@ fn materialize(
     if kind == FileKind::Spreadsheet
         && let Ok(sheets) = attachments::spreadsheet_csv(&attachment.bytes)
     {
+        // Bounded by the same row, column and cell caps as the text view.
         let stem = name
             .rsplit_once('.')
             .map(|(stem, _)| stem)
@@ -177,7 +183,13 @@ impl Tool for ReadAttachment {
         if attachment.kind == FileKind::Image {
             return image_output(&attachment.bytes, &attachment.file_name);
         }
-        let page = attachment.text(self.transcriber.as_ref()).await?;
+        self.task.record_source(
+            Self::NAME_STR,
+            format!("attachment:{}", attachment.file_name),
+        );
+        let page = attachment
+            .text(self.transcriber.as_ref(), &self.task.meter)
+            .await?;
         let view = PageView::of(
             &page,
             args.offset.unwrap_or(0),

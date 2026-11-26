@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use gaia_agent::agent::governor::TraceEvent;
 use gaia_agent::agent::{GaiaAgent, ModelHandle, TaskStatus};
-use gaia_agent::config::{Limits, ModelConfig};
+use gaia_agent::config::{Limits, ModelConfig, UnknownCostPolicy};
 use gaia_agent::gaia::{Attachment, Question};
 use gaia_agent::net::SafeHttp;
 use gaia_agent::redact::Redactor;
@@ -23,6 +23,8 @@ fn limits() -> Limits {
         max_tokens_per_task: 1_000_000,
         task_timeout: Duration::from_secs(30),
         task_retries: 0,
+        // The scripted mock model has no catalog price.
+        unknown_cost: UnknownCostPolicy::Allow,
         ..Limits::default()
     }
 }
@@ -210,10 +212,13 @@ async fn token_budget_stops_the_run_and_forces_an_answer() {
         // This reply answers the forced-answer fallback call instead.
         MockTurn::text("Best estimate from the evidence.\nFINAL ANSWER: 42"),
     ]);
+    // 13k admits the first request (projected ~5k plus a ~7k forced-answer
+    // reserve); after 5k are used, a second request plus its reserve no
+    // longer fits, but the forced answer alone (~7k) does.
     let result = agent(
         &model,
         Limits {
-            max_tokens_per_task: 4_000,
+            max_tokens_per_task: 13_000,
             ..limits()
         },
         false,
@@ -331,16 +336,14 @@ async fn ssrf_attempts_from_the_model_are_refused() {
     let result = agent(&model, limits(), false)
         .solve(&question("q"), None)
         .await;
+    // Refusals are recorded as policy denials, distinct from tool failures.
     let failures: Vec<_> = result
         .trace
         .iter()
         .filter_map(|event| match event {
-            TraceEvent::ToolResult {
-                name,
-                ok: false,
-                output,
-                ..
-            } if name == "fetch_url" => Some(output.clone()),
+            TraceEvent::PolicyDenied { name, reason, .. } if name == "fetch_url" => {
+                Some(reason.clone())
+            }
             _ => None,
         })
         .collect();
@@ -451,15 +454,25 @@ async fn slow_tools_hit_the_task_timeout() {
         task_timeout: Duration::from_secs(1),
         ..limits()
     };
+    let started = std::time::Instant::now();
     let result = agent(&model, limits, true)
         .solve(&question("q"), None)
         .await;
-    assert_eq!(result.status, TaskStatus::NoAnswer);
+    // Research stops at the research deadline (timeout minus the
+    // forced-answer reserve); the forced answer uses what was gathered.
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(result.status, TaskStatus::AnsweredAfterLimit, "{result:?}");
     assert!(
         result
             .error
             .as_deref()
-            .is_some_and(|error| error.contains("timed out"))
+            .is_some_and(|error| error.contains("research time ran out")),
+        "{:?}",
+        result.error
     );
 }
 

@@ -132,12 +132,47 @@ pub struct Limits {
     pub max_download_bytes: u64,
     /// Characters of a single tool result shown to the model.
     pub max_tool_output_chars: usize,
-    /// Estimated USD per evaluation run; new tasks are not started above it.
+    /// Estimated USD per evaluation run. A task starts only if the run's
+    /// known spend, plus the reservations of running tasks, plus this task's
+    /// own ceiling stays within it (see `agent::budget`).
     pub max_cost_usd_per_run: Option<f64>,
+    /// Estimated USD per task (all attempts and the forced answer). The
+    /// governor refuses a model call whose projected cost would exceed it.
+    pub max_cost_usd_per_task: Option<f64>,
+    /// Model requests per task, across retries and the forced answer.
+    pub max_model_calls: u32,
+    /// Secondary-service calls per task.
+    pub max_search_calls: u32,
+    pub max_transcriptions: u32,
+    pub max_video_calls: u32,
+    /// What to do when a cost cap is set but a cost cannot be estimated.
+    pub unknown_cost: UnknownCostPolicy,
+    /// Operator-supplied per-call estimates for secondary services, in USD.
+    /// Without one, a service's spend is counted but not priced.
+    pub service_prices: ServicePrices,
     /// Tasks executed concurrently by the evaluation runner.
     pub concurrency: usize,
     /// Additional attempts for a task that failed with a transient error.
     pub task_retries: u32,
+}
+
+/// Policy for spend that cannot be estimated while a cost cap is active:
+/// a model without catalog prices, a provider response without usage, or a
+/// secondary service without a configured per-call price.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UnknownCostPolicy {
+    /// Do not start (or continue) work whose cost cannot be accounted for.
+    Refuse,
+    /// Proceed, count the unpriced calls, and mark the estimate incomplete.
+    Allow,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize)]
+pub struct ServicePrices {
+    pub search: Option<f64>,
+    pub transcription: Option<f64>,
+    pub video: Option<f64>,
 }
 
 impl Default for Limits {
@@ -152,6 +187,13 @@ impl Default for Limits {
             max_download_bytes: 25 * 1024 * 1024,
             max_tool_output_chars: 12_000,
             max_cost_usd_per_run: Some(10.0),
+            max_cost_usd_per_task: Some(1.0),
+            max_model_calls: 32,
+            max_search_calls: 15,
+            max_transcriptions: 3,
+            max_video_calls: 4,
+            unknown_cost: UnknownCostPolicy::Refuse,
+            service_prices: ServicePrices::default(),
             concurrency: 2,
             task_retries: 1,
         }
@@ -305,18 +347,54 @@ impl Config {
                 defaults.max_tool_output_chars,
                 500..=200_000,
             )?,
-            max_cost_usd_per_run: match env.get("MAX_COST_USD_PER_RUN") {
-                None => defaults.max_cost_usd_per_run,
-                Some(value) if value.eq_ignore_ascii_case("none") => None,
-                Some(value) => Some(parse_value::<f64>("MAX_COST_USD_PER_RUN", &value).and_then(
-                    |cost| {
-                        if cost.is_finite() && cost > 0.0 {
-                            Ok(cost)
-                        } else {
-                            Err(invalid("MAX_COST_USD_PER_RUN", "must be a positive number"))
-                        }
-                    },
-                )?),
+            max_cost_usd_per_run: optional_cost(
+                env,
+                "MAX_COST_USD_PER_RUN",
+                defaults.max_cost_usd_per_run,
+            )?,
+            max_cost_usd_per_task: optional_cost(
+                env,
+                "MAX_COST_USD_PER_TASK",
+                defaults.max_cost_usd_per_task,
+            )?,
+            max_model_calls: parse(
+                env,
+                "AGENT_MAX_MODEL_CALLS",
+                defaults.max_model_calls,
+                1..=500,
+            )?,
+            max_search_calls: parse(
+                env,
+                "AGENT_MAX_SEARCH_CALLS",
+                defaults.max_search_calls,
+                0..=200,
+            )?,
+            max_transcriptions: parse(
+                env,
+                "AGENT_MAX_TRANSCRIPTIONS",
+                defaults.max_transcriptions,
+                0..=50,
+            )?,
+            max_video_calls: parse(
+                env,
+                "AGENT_MAX_VIDEO_CALLS",
+                defaults.max_video_calls,
+                0..=50,
+            )?,
+            unknown_cost: match env.get("UNKNOWN_COST_POLICY").as_deref() {
+                None | Some("refuse") => UnknownCostPolicy::Refuse,
+                Some("allow") => UnknownCostPolicy::Allow,
+                Some(other) => {
+                    return Err(invalid_owned(
+                        "UNKNOWN_COST_POLICY",
+                        format!("unknown policy `{other}` (expected refuse or allow)"),
+                    ));
+                }
+            },
+            service_prices: ServicePrices {
+                search: optional_cost(env, "SEARCH_COST_USD_PER_CALL", None)?,
+                transcription: optional_cost(env, "TRANSCRIPTION_COST_USD_PER_CALL", None)?,
+                video: optional_cost(env, "VIDEO_COST_USD_PER_CALL", None)?,
             },
             concurrency: parse(env, "EVAL_CONCURRENCY", defaults.concurrency, 1..=16)?,
             task_retries: parse(env, "EVAL_TASK_RETRIES", defaults.task_retries, 0..=5)?,
@@ -626,6 +704,25 @@ where
     raw.trim()
         .parse()
         .map_err(|error: T::Err| invalid_owned(name, error.to_string()))
+}
+
+/// A positive USD amount, `none` to disable, or the default when unset.
+fn optional_cost(
+    env: &dyn Env,
+    name: &'static str,
+    default: Option<f64>,
+) -> Result<Option<f64>, ConfigError> {
+    match env.get(name) {
+        None => Ok(default),
+        Some(value) if value.eq_ignore_ascii_case("none") => Ok(None),
+        Some(value) => parse_value::<f64>(name, &value).and_then(|cost| {
+            if cost.is_finite() && cost >= 0.0 {
+                Ok(Some(cost))
+            } else {
+                Err(invalid(name, "must be a non-negative number or `none`"))
+            }
+        }),
+    }
 }
 
 fn invalid(name: &'static str, reason: &str) -> ConfigError {

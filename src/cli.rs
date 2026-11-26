@@ -5,14 +5,13 @@ use std::sync::Arc;
 
 use anyhow::{Context, bail};
 use clap::{Args, Parser, Subcommand};
-use tokio_util::sync::CancellationToken;
 
 use crate::agent::TaskResult;
 use crate::agent::governor::TraceEvent;
 use crate::app::App;
 use crate::config::{AuthMode, Config};
-use crate::eval::runner::{Progress, ProgressSink};
-use crate::eval::{submission, summarize};
+use crate::eval::runner::{Progress, ProgressSink, RunControl};
+use crate::eval::{score_report, submission, summarize_with_attempts};
 use crate::gaia::Question;
 
 #[derive(Parser)]
@@ -51,10 +50,15 @@ pub enum Command {
     },
     /// Run the agent over several questions and save the results as a run.
     Evaluate(EvaluateArgs),
-    /// Continue an interrupted, cancelled or budget-stopped run.
+    /// Continue an interrupted, cancelled or budget-stopped run. Refused if
+    /// the configuration differs from the run's recorded experiment.
     Resume {
         #[arg(long)]
         run_id: String,
+        /// Resume although this binary was built from a different (or
+        /// uncommitted) source revision. Recorded in the manifest.
+        #[arg(long)]
+        allow_source_change: bool,
     },
     /// List saved runs.
     Runs,
@@ -95,18 +99,24 @@ pub struct EvaluateArgs {
 pub struct SubmitArgs {
     #[arg(long)]
     pub run_id: String,
-    /// Validate and save the payload without sending it (the default).
+    /// Prepare and show the candidate without sending it (the default).
     #[arg(long, conflicts_with = "confirm")]
     pub dry_run: bool,
     /// Actually send the submission. Updates the public leaderboard.
-    #[arg(long)]
+    /// Requires --candidate.
+    #[arg(long, requires = "candidate")]
     pub confirm: bool,
+    /// The digest of the candidate you reviewed in the dry run (at least
+    /// 12 characters). Sending is refused if the run has changed since.
+    #[arg(long)]
+    pub candidate: Option<String>,
     /// Hugging Face username (default: HF_USERNAME / SPACE_AUTHOR_NAME).
     #[arg(long)]
     pub username: Option<String>,
-    /// Submit even if this run already has a pending, uncertain or successful submission.
-    #[arg(long)]
-    pub force_resubmit: bool,
+    /// Submit again despite previous attempt N, which is pending, uncertain
+    /// or successful. Check the leaderboard first.
+    #[arg(long, value_name = "N")]
+    pub override_previous: Option<u32>,
 }
 
 pub async fn run(cli: Cli) -> anyhow::Result<()> {
@@ -117,7 +127,10 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Questions { random, json } => questions(&app, random, json).await,
         Command::Solve { task_id, random } => solve(&app, task_id, random).await,
         Command::Evaluate(args) => evaluate(&app, args).await,
-        Command::Resume { run_id } => resume(&app, &run_id).await,
+        Command::Resume {
+            run_id,
+            allow_source_change,
+        } => resume(&app, &run_id, allow_source_change).await,
         Command::Runs => runs(&app),
         Command::Results {
             run_id,
@@ -233,6 +246,33 @@ async fn doctor(app: &App) -> anyhow::Result<()> {
         ),
     };
     check(true, "tools", app.services.enabled_tools().join(", "));
+    if let Ok(agent) = app.agent() {
+        match agent.cost_refusal() {
+            Some(refusal) => ready &= check(false, "cost accounting", refusal),
+            None => {
+                let model = agent.cost_model();
+                let unpriced = model.unpriced(app.services.enabled_services());
+                check(
+                    true,
+                    "cost accounting",
+                    if unpriced.is_empty() {
+                        "every enabled paid component has a price".to_owned()
+                    } else {
+                        format!(
+                            "UNKNOWN_COST_POLICY=allow: estimates exclude {}",
+                            unpriced.join(", ")
+                        )
+                    },
+                );
+                if let Some(ceiling) = agent.task_cost_ceiling() {
+                    note(
+                        "task cost ceiling",
+                        format!("${ceiling:.2} reserved per running task"),
+                    );
+                }
+            }
+        }
+    }
 
     match app.gaia.questions().await {
         Ok(questions) => {
@@ -330,19 +370,20 @@ async fn solve(app: &App, task_id: Option<String>, random: bool) -> anyhow::Resu
         let task_id = task_id.context("pass --task-id or --random")?;
         find_question(app, &task_id).await?
     };
-    let manifest = app.store.create(
-        &app.config.model.reference,
-        app.settings(),
+    let evaluator = app.evaluator()?;
+    let benchmark = app.gaia.questions().await?;
+    let manifest = app.create_run(
+        &evaluator,
+        &benchmark,
         vec![question.clone()],
         Some("solve".to_owned()),
     )?;
-    let evaluator = app.evaluator()?;
     println!(
         "Solving {} (run {})\n{}\n",
         question.task_id, manifest.id, question.question
     );
     evaluator
-        .run(&manifest.id, CancellationToken::new(), None)
+        .run(&manifest.id, RunControl::default(), None)
         .await?;
     let result = app
         .store
@@ -363,6 +404,7 @@ async fn find_question(app: &App, task_id: &str) -> anyhow::Result<Question> {
 
 async fn evaluate(app: &App, args: EvaluateArgs) -> anyhow::Result<()> {
     let all = app.gaia.questions().await?;
+    let benchmark = all.clone();
     let selected: Vec<Question> = if !args.task_id.is_empty() {
         let missing: Vec<_> = args
             .task_id
@@ -382,39 +424,47 @@ async fn evaluate(app: &App, args: EvaluateArgs) -> anyhow::Result<()> {
     } else {
         bail!("choose --all, --limit N or --task-id ID");
     };
-    let manifest = app.store.create(
-        &app.config.model.reference,
-        app.settings(),
-        selected,
-        args.label,
-    )?;
+    let evaluator = app.evaluator()?;
+    let manifest = app.create_run(&evaluator, &benchmark, selected, args.label)?;
     println!(
-        "Run {} with {} question(s), model {}",
+        "Run {} with {} question(s), model {}, experiment {}",
         manifest.id,
         manifest.questions.len(),
-        manifest.model
+        manifest.model,
+        &evaluator.experiment.fingerprint[..12]
     );
-    execute(app, &manifest.id).await
+    execute(app, evaluator, &manifest.id).await
 }
 
-async fn resume(app: &App, run_id: &str) -> anyhow::Result<()> {
+async fn resume(app: &App, run_id: &str, allow_source_change: bool) -> anyhow::Result<()> {
     let manifest = app.store.load_manifest(run_id)?;
     println!("Resuming run {} ({:?})", manifest.id, manifest.status);
-    execute(app, run_id).await
+    let mut evaluator = app.evaluator()?;
+    evaluator.allow_source_change = allow_source_change;
+    execute(app, evaluator, run_id).await
 }
 
-async fn execute(app: &App, run_id: &str) -> anyhow::Result<()> {
-    let evaluator = app.evaluator()?;
-    let cancel = CancellationToken::new();
-    let on_signal = cancel.clone();
+async fn execute(
+    app: &App,
+    evaluator: crate::eval::runner::Evaluator,
+    run_id: &str,
+) -> anyhow::Result<()> {
+    let control = RunControl::default();
+    let on_signal = control.clone();
     tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
             eprintln!(
-                "\nCancelling: running tasks finish, no new tasks start. Press Ctrl-C again to abort."
+                "\nStopping: no new tasks start; running tasks finish and are saved. Press Ctrl-C again to abort them."
             );
-            on_signal.cancel();
+            on_signal.stop.cancel();
             if tokio::signal::ctrl_c().await.is_ok() {
-                std::process::exit(130);
+                eprintln!(
+                    "\nAborting: running tasks are interrupted and saved as cancelled. Requests already sent may still be billed. Press Ctrl-C a third time to exit without saving."
+                );
+                on_signal.abort.cancel();
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    std::process::exit(130);
+                }
             }
         }
     });
@@ -424,18 +474,17 @@ async fn execute(app: &App, run_id: &str) -> anyhow::Result<()> {
         Progress::TaskFinished {
             task_id,
             status,
-            answer,
+            has_answer,
         } => {
             println!(
-                "← {task_id} {status:?}: {}",
-                answer.as_deref().unwrap_or("-")
+                "← {task_id} {status:?}{}",
+                if has_answer { " (answer recorded)" } else { "" }
             );
         }
         Progress::Finished { status, .. } => println!("Run finished: {status:?}"),
     });
-    let manifest = evaluator.run(run_id, cancel, Some(sink)).await?;
-    let results = app.store.load_results(run_id)?;
-    print_summary(&manifest.questions, &results);
+    let manifest = evaluator.run(run_id, control, Some(sink)).await?;
+    print_summary(app, &manifest)?;
     println!(
         "\nInspect: gaia-agent results --run-id {run_id}\nPrepare: gaia-agent submit --run-id {run_id} --dry-run"
     );
@@ -443,9 +492,12 @@ async fn execute(app: &App, run_id: &str) -> anyhow::Result<()> {
 }
 
 fn runs(app: &App) -> anyhow::Result<()> {
-    let manifests = app.store.list()?;
+    let (manifests, unreadable) = app.store.list_report();
     if manifests.is_empty() {
         println!("No runs yet. Start one with `gaia-agent evaluate --limit 3`.");
+    }
+    for run in &unreadable {
+        println!("{}  UNREADABLE: {}", run.id, run.reason);
     }
     for manifest in manifests {
         let done = app.store.load_results(&manifest.id)?.len();
@@ -487,12 +539,20 @@ fn results(app: &App, run_id: &str, task_id: Option<&str>, json: bool) -> anyhow
     }
     let results = app.store.load_results(run_id)?;
     if json {
+        let attempts = app.store.load_all_attempts(run_id)?;
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "manifest": manifest,
-                "summary": summarize(manifest.questions.len(), &results),
+                "summary": summarize_with_attempts(
+                    manifest.questions.len(),
+                    manifest.benchmark.as_ref().map(|benchmark| benchmark.question_count),
+                    &results,
+                    &attempts,
+                ),
                 "results": results,
+                "attempts": attempts,
+                "submissions": app.store.load_submissions(run_id)?,
             }))?
         );
         return Ok(());
@@ -511,34 +571,62 @@ fn results(app: &App, run_id: &str, task_id: Option<&str>, json: bool) -> anyhow
             result.answer.as_deref().unwrap_or("-")
         );
     }
-    print_summary(&manifest.questions, &results);
+    print_summary(app, &manifest)?;
     Ok(())
 }
 
-fn print_summary(questions: &[Question], results: &[TaskResult]) {
-    let summary = summarize(questions.len(), results);
+fn print_summary(app: &App, manifest: &crate::eval::store::RunManifest) -> anyhow::Result<()> {
+    let results = app.store.load_results(&manifest.id)?;
+    let attempts = app.store.load_all_attempts(&manifest.id)?;
+    let summary = summarize_with_attempts(
+        manifest.questions.len(),
+        manifest
+            .benchmark
+            .as_ref()
+            .map(|benchmark| benchmark.question_count),
+        &results,
+        &attempts,
+    );
     println!(
-        "\n{} of {} finished: {} answered, {} answered after a limit, {} without answer, {} failed",
+        "\n{:?}{}",
+        manifest.status,
+        manifest
+            .note
+            .as_ref()
+            .map(|note| format!(": {note}"))
+            .unwrap_or_default()
+    );
+    println!(
+        "{} of {} selected questions finished: {} answered, {} answered after a limit, {} without answer, {} failed, {} cancelled",
         summary.finished,
         summary.total_questions,
         summary.answered,
         summary.answered_after_limit,
         summary.no_answer,
-        summary.failed
+        summary.failed,
+        summary.cancelled
     );
     println!(
-        "Completion rate {:.0}% (completion is not accuracy)",
-        summary.completion_rate * 100.0
+        "Answered {:.0}% of the selected questions{} (an answer is not necessarily correct)",
+        summary.completion_rate * 100.0,
+        summary
+            .benchmark_coverage
+            .map(|coverage| format!(", {:.0}% of the benchmark", coverage * 100.0))
+            .unwrap_or_default()
     );
     println!(
-        "Tokens: {} in / {} out; estimated cost ${:.4}{}; mean {:.1}s per task; {} model calls, {} tool calls ({} skipped)",
+        "All {} attempts: {} in / {} out tokens; estimated cost ${:.4}{}; mean {:.1}s per task; {} model calls, {} tool calls ({} skipped)",
+        attempts.len(),
         summary.input_tokens,
         summary.output_tokens,
         summary.estimated_cost_usd,
         if summary.cost_complete {
-            ""
+            String::new()
         } else {
-            " (incomplete: some prices unknown)"
+            format!(
+                " (incomplete: {} request(s) without usage, or unpriced services)",
+                summary.requests_without_usage
+            )
         },
         summary.mean_duration_ms as f64 / 1000.0,
         summary.model_calls,
@@ -548,6 +636,7 @@ fn print_summary(questions: &[Question], results: &[TaskResult]) {
     for (tool, (calls, failures)) in &summary.tool_reliability {
         println!("  {tool:<16} {calls:>3} calls, {failures} failed");
     }
+    Ok(())
 }
 
 fn print_trace(result: &TaskResult) {
@@ -630,6 +719,18 @@ fn print_trace(result: &TaskResult) {
             TraceEvent::BudgetStop { at_ms, reason } => {
                 println!("[{:>6.1}s] ■ stopped: {reason}", *at_ms as f64 / 1000.0)
             }
+            other => {
+                let (title, detail) = other.describe();
+                println!(
+                    "[{:>6.1}s] {title}{}",
+                    other.at_ms() as f64 / 1000.0,
+                    if detail.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {}", one_line(&detail, 240))
+                    }
+                );
+            }
         }
     }
     println!(
@@ -650,7 +751,6 @@ fn print_trace(result: &TaskResult) {
 
 async fn submit(app: &App, args: SubmitArgs) -> anyhow::Result<()> {
     let manifest = app.store.load_manifest(&args.run_id)?;
-    let results = app.store.load_results(&args.run_id)?;
     let username = args
         .username
         .or_else(|| app.config.gaia.username.clone())
@@ -661,51 +761,83 @@ async fn submit(app: &App, args: SubmitArgs) -> anyhow::Result<()> {
         .agent_code_url
         .clone()
         .context("set AGENT_CODE_URL")?;
-    let payload = submission::build(&manifest.questions, &results, &username, &agent_code)?;
-    let path = app.store.save_preview(&args.run_id, &payload)?;
+    let candidate = submission::prepare(&app.store, &args.run_id, &username, &agent_code)?;
+    let path = app.store.save_preview(&args.run_id, &candidate)?;
     println!(
-        "Username:   {}\nAgent code: {}\nAnswers:    {} of {} questions",
-        payload.username,
-        payload.agent_code,
-        payload.answers.len(),
-        manifest.questions.len()
+        "Username:   {}\nAgent code: {}\nAnswers:    {} of {} questions in the run{}",
+        candidate.payload.username,
+        candidate.payload.agent_code,
+        candidate.payload.answers.len(),
+        manifest.questions.len(),
+        candidate
+            .benchmark_questions
+            .map(|count| format!(" ({count} in the benchmark)"))
+            .unwrap_or_default()
     );
-    for answer in &payload.answers {
+    for answer in &candidate.payload.answers {
         println!("  {}  {}", answer.task_id, answer.submitted_answer);
     }
-    println!("Payload saved to {}", path.display());
+    let history = app.store.load_submissions(&args.run_id)?;
+    for record in &history {
+        println!(
+            "Previous attempt {}: {:?} by {} at {}{}",
+            record.sequence,
+            record.state,
+            record.submitted_by,
+            record.attempted_at.to_rfc3339(),
+            record
+                .error
+                .as_ref()
+                .map(|error| format!(" ({error})"))
+                .unwrap_or_default()
+        );
+    }
+    println!(
+        "Candidate:  {}\nCandidate saved to {}",
+        candidate.sha256,
+        path.display()
+    );
     if !args.confirm {
         println!(
-            "\nDry run: nothing was sent. Re-run with --confirm to submit to {}/submit.",
-            app.gaia.base_url()
+            "\nDry run: nothing was sent. To send exactly this candidate once:\n  gaia-agent submit --run-id {} --confirm --candidate {}",
+            args.run_id,
+            candidate.short_digest()
         );
         return Ok(());
     }
     print!(
-        "\nThis updates the public leaderboard for `{username}`. Type the username to confirm: "
+        "\nThis sends candidate {} to {}/submit once and updates the public leaderboard for `{username}`.\nType the username to confirm: ",
+        candidate.short_digest(),
+        app.gaia.base_url()
     );
     std::io::stdout().flush()?;
     let mut typed = String::new();
     std::io::stdin().read_line(&mut typed)?;
-    if typed.trim() != username {
-        bail!("confirmation did not match; nothing was sent");
-    }
+    let approval = submission::Approval {
+        candidate_sha256: args.candidate.unwrap_or_default(),
+        typed_username: typed.trim().to_owned(),
+        override_of: args.override_previous,
+    };
     let operator = format!("cli:{username}");
     let response = submission::submit(
         &app.store,
         &app.gaia,
         &args.run_id,
-        payload,
+        &username,
+        &agent_code,
+        &approval,
         &operator,
-        args.force_resubmit,
     )
     .await?;
+    let report = score_report(
+        &response,
+        candidate.payload.answers.len(),
+        candidate.benchmark_questions,
+    );
     println!(
-        "\nOfficial result for {}: {:.1}% ({} of {} correct)\n{}\n{}",
+        "\nOfficial response for {}: {}\nServer message: {}\n{}",
         response.username,
-        response.score,
-        response.correct_count,
-        response.total_attempted,
+        report.describe(),
         response.message,
         response.timestamp
     );

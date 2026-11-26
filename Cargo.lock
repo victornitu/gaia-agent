@@ -3122,6 +3122,7 @@ dependencies = [
  "regex",
  "reqwest 0.13.5",
  "rig",
+ "rsa",
  "schemars 1.2.3",
  "serde",
  "serde_json",
