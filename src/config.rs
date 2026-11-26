@@ -249,7 +249,7 @@ pub struct WebConfig {
 #[derive(Clone, Debug)]
 pub struct OAuthConfig {
     pub client_id: String,
-    pub client_secret: Secret,
+    pub client_secret: Option<Secret>,
     pub scopes: Vec<String>,
     pub provider_url: String,
 }
@@ -520,12 +520,9 @@ fn web_config(env: &dyn Env, space_id: Option<String>) -> Result<WebConfig, Conf
         .map(|client_id| -> Result<_, ConfigError> {
             Ok(OAuthConfig {
                 client_id,
-                client_secret: Secret::new(env.get("OAUTH_CLIENT_SECRET").ok_or(
-                    ConfigError::Missing {
-                        name: "OAUTH_CLIENT_SECRET",
-                        reason: "OAUTH_CLIENT_ID is set".to_owned(),
-                    },
-                )?),
+                // Hugging Face marks the secret as deprecated in favour of
+                // PKCE; it is used when present, PKCE is always used.
+                client_secret: env.get("OAUTH_CLIENT_SECRET").map(Secret::new),
                 // Only identity is needed: never request write or inference scopes.
                 scopes: vec!["openid".to_owned(), "profile".to_owned()],
                 provider_url: env

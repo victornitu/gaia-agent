@@ -32,7 +32,8 @@ pub const USER_AGENT: &str = concat!(
     " (Hugging Face Agents Course; +https://huggingface.co/spaces/victornitu/Final_Assignment_Template)"
 );
 
-const ALLOWED_PORTS: [u16; 4] = [80, 443, 8080, 8443];
+/// Hugging Face Spaces only allow outbound traffic to ports 80, 443 and 8080.
+const ALLOWED_PORTS: [u16; 3] = [80, 443, 8080];
 const MAX_REDIRECTS: usize = 5;
 
 #[derive(Debug, Error)]

@@ -155,9 +155,10 @@ impl Oidc {
                 Ok(CoreClient::from_provider_metadata(
                     metadata,
                     ClientId::new(self.config.client_id.clone()),
-                    Some(ClientSecret::new(
-                        self.config.client_secret.expose().to_owned(),
-                    )),
+                    self.config
+                        .client_secret
+                        .as_ref()
+                        .map(|secret| ClientSecret::new(secret.expose().to_owned())),
                 )
                 .set_redirect_uri(redirect))
             })

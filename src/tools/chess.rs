@@ -78,8 +78,7 @@ pub fn analyse(fen: &str) -> Result<ChessOutput, ToolError> {
     let position: Chess = fen
         .into_position(CastlingMode::Standard)
         .map_err(|error| ToolError::InvalidArgs(format!("illegal position: {error}")))?;
-    let san =
-        |position: &Chess, m: &Move| SanPlus::from_move(position.clone(), *m).to_string();
+    let san = |position: &Chess, m: &Move| SanPlus::from_move(position.clone(), *m).to_string();
     let moves = position.legal_moves();
     let mut output = ChessOutput {
         side_to_move: format!("{:?}", position.turn()).to_lowercase(),

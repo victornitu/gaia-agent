@@ -59,7 +59,9 @@ impl Redactor {
             secrets.push(video.api_key.expose().to_owned());
         }
         if let Some(oauth) = &config.web.oauth {
-            secrets.push(oauth.client_secret.expose().to_owned());
+            if let Some(secret) = &oauth.client_secret {
+                secrets.push(secret.expose().to_owned());
+            }
         }
         for name in [
             "ANTHROPIC_API_KEY",

@@ -25,7 +25,7 @@
       </form>
       {% endif %}
     {% else %}
-      {% if layout.login_available %}<a class="button" href="/login">Sign in with Hugging Face</a>{% else %}<span class="muted">read-only</span>{% endif %}
+      {% if layout.login_available %}<a class="button" href="/login" target="_blank" rel="noopener">Sign in with Hugging Face</a>{% else %}<span class="muted">read-only</span>{% endif %}
     {% endif %}
   </div>
 </header>

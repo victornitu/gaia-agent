@@ -1,0 +1,11 @@
+target
+data
+vendor
+.git
+.env
+.env.*
+docs
+examples
+tests
+*.md
+!README.md

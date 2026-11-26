@@ -62,7 +62,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "serd
 shakmaty = "0.30"
 
 # Sandboxed Python (CPython compiled to WASI, executed by wasmtime).
-wasmtime = { version = "51", default-features = false, features = ["cranelift", "runtime", "cache", "parallel-compilation", "std"] }
+wasmtime = { version = "51", default-features = false, features = ["cranelift", "runtime", "parallel-compilation", "std"] }
 wasmtime-wasi = "51"
 
 # Utilities.
