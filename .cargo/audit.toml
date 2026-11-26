@@ -3,9 +3,11 @@
 [advisories]
 ignore = [
     # rsa 0.9 (Marvin attack, timing side channel on private-key operations).
-    # Reached only through openidconnect, which uses rsa to *verify* RS256
-    # ID-token signatures with the provider's public keys. This application
-    # holds no RSA private key, so the attack does not apply. Revisit when
-    # openidconnect moves to rsa >= 0.10.
+    # In the shipped binary it is reached only through openidconnect, which
+    # uses rsa to *verify* RS256 ID-token signatures with the provider's
+    # public keys; the application holds no RSA private key. The only
+    # private-key operations are in tests/oidc.rs (dev-dependency), on a key
+    # generated for the test run. Revisit when openidconnect moves to
+    # rsa >= 0.10. Mirrored in deny.toml.
     "RUSTSEC-2023-0071",
 ]

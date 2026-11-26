@@ -1,0 +1,53 @@
+# cargo-deny policy (https://embarkstudios.github.io/cargo-deny/).
+# Run with `cargo deny check`; `scripts/check.sh` runs it as a quality gate.
+# Every exception below has a written reason and is reviewed in
+# docs/10-security-and-threat-model.md and docs/17-independent-review-and-remediation.md.
+
+[graph]
+all-features = true
+
+[advisories]
+# Unmaintained crates deeper in the tree are reported by `cargo audit` as
+# warnings and reviewed; only direct dependencies fail this check.
+unmaintained = "workspace"
+ignore = [
+    { id = "RUSTSEC-2023-0071", reason = "rsa timing side channel on private-key operations. The shipped binary only verifies ID-token signatures with public keys (via openidconnect). Private-key operations happen only in tests/oidc.rs, on a throwaway key generated for the test run." },
+    { id = "RUSTSEC-2026-0543", reason = "chrono is marked unmaintained, with no known vulnerability. Used for timestamps and date parsing only. Replacement (jiff or time) is tracked in docs/16-limitations-and-roadmap.md." },
+]
+
+[licenses]
+confidence-threshold = 0.9
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MIT",
+    "MIT-0",
+    "BSD-1-Clause",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "0BSD",
+    "BSL-1.0",
+    "CC0-1.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "CDLA-Permissive-2.0",
+]
+# Copyleft dependencies are listed one by one, so a new one fails the check.
+# They are NOT compatible with distributing the binary under this crate's
+# declared Apache-2.0 licence alone: see finding S-06 for the owner decision
+# (relicense the project under AGPL-3.0-or-later, or replace both crates).
+exceptions = [
+    { crate = "evalexpr", allow = ["AGPL-3.0-only"] },
+    { crate = "shakmaty", allow = ["GPL-3.0-or-later"] },
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
