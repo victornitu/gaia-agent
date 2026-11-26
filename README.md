@@ -59,6 +59,7 @@ scripts/fetch-python-wasm.sh      # optional: enables run_python (25 MB, checksu
 cargo run -- doctor               # checks configuration and connectivity; prints no secrets
 cargo run -- questions            # lists the 20 questions
 cargo run -- solve --task-id <id> # solves one question and prints the full trace
+scripts/check.sh                  # every offline quality gate (no credentials, no cost)
 ```
 
 ## CLI
@@ -69,11 +70,11 @@ cargo run -- solve --task-id <id> # solves one question and prints the full trac
 | `questions [--random] [--json]` | List questions |
 | `solve --task-id ID \| --random` | Solve one question; saved as a one-task run |
 | `evaluate --limit N \| --all \| --task-id ID…` | Batch run with concurrency, cost budget and Ctrl-C cancellation |
-| `resume --run-id RUN` | Re-run unfinished and failed tasks |
+| `resume --run-id RUN [--allow-source-change]` | Re-run unfinished, failed and cancelled tasks, under the run's recorded experiment identity |
 | `runs` | List saved runs |
 | `results --run-id RUN [--task-id ID] [--json]` | Summary table, or one task's full trace |
-| `submit --run-id RUN [--dry-run]` | Validate and save the payload (the default; nothing is sent) |
-| `submit --run-id RUN --confirm` | Send it, after you type your username to confirm |
+| `submit --run-id RUN [--dry-run]` | Prepare and show the candidate and its digest (the default; nothing is sent) |
+| `submit --run-id RUN --confirm --candidate DIGEST` | Send exactly that candidate once, after you type your username to confirm |
 | `serve` | Start the web app on `BIND_ADDR` |
 
 Each command has full examples in [docs/08-evaluation-framework.md](docs/08-evaluation-framework.md).
@@ -101,11 +102,11 @@ To deploy, set the API keys as Space **secrets** and push this repository to the
 
 ## Benchmark integrity
 
-The agent answers every question with its configured model and tools at runtime. No answers, task-specific logic or question-specific facts appear anywhere in this repository, and submissions happen only on explicit human confirmation. See [docs/10-security-and-threat-model.md](docs/10-security-and-threat-model.md).
+The agent answers every question with its configured model and tools at runtime. No answers, task-specific logic or question-specific facts appear anywhere in this repository. The runtime agent is instructed not to look for answer keys or other solutions, and its research tools cannot reach the scoring API, running Spaces or recognisable benchmark-answer material; every source it reads is recorded. Submissions happen only after a human approves a specific candidate. See [docs/10-security-and-threat-model.md](docs/10-security-and-threat-model.md).
 
 ## Documentation
 
-The documentation is written as a self-contained course on building agents with Rig. Suggested reading order: 14 (the learning guide), then 02, 03, 09, 05, 04, then the rest as needed.
+The documentation is written as a self-contained course on building agents with Rig. Suggested reading order: 14 (the learning guide), then 02, 03, 09, 05, 04, then the rest as needed. For the independent review and what it changed: 18 (lessons), then 17 (tracker), then the revised 09 (guarantee register).
 
 | # | Document |
 | --- | --- |
@@ -126,8 +127,10 @@ The documentation is written as a self-contained course on building agents with 
 | 14 | [Learning guide](docs/14-learning-guide.md) |
 | 15 | [Development journal](docs/15-development-journal.md) |
 | 16 | [Limitations and roadmap](docs/16-limitations-and-roadmap.md) |
+| 17 | [Independent review and remediation (tracker)](docs/17-independent-review-and-remediation.md) |
+| 18 | [Lessons from the independent review](docs/18-lessons-from-independent-review.md) |
 | ADR | [Architecture decision records](docs/adr/) |
 
 ## License
 
-Apache-2.0.
+`Cargo.toml` declares Apache-2.0 for this crate's source. **Note:** two dependencies are copyleft: `evalexpr` (AGPL-3.0-only, calculator) and `shakmaty` (GPL-3.0-or-later, chess). A binary or image built from this repository is therefore subject to their terms. Whether to relicense the project or replace those crates is an open owner decision (finding S-06 in [docs/17](docs/17-independent-review-and-remediation.md)).

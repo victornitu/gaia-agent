@@ -47,21 +47,26 @@ What our code decides: everything around it, including budgets, duplicate skippi
 
 ## Execution limits (all enforced in Rust)
 
-| Limit | Default | Enforced by |
-| --- | --- | --- |
-| Model turns | 24 | Rig `max_turns` → forced answer |
-| Tokens per task | 600,000 | governor `on_completion_call` → stop → forced answer |
-| Tool calls per task | 30 | governor `on_dispatch` → `skip` with an explanation |
-| Identical calls (same name and canonicalised arguments) | 2 | governor `on_dispatch` → `skip` |
-| Format retries | 2 | governor `on_model_turn_finished` |
-| Wall clock per task | 600 s | `tokio::time::timeout` |
-| Output tokens per call | 8,192 | Rig `max_tokens` |
-| Tool output shown to the model | 12,000 chars | each tool (paging) |
-| Download size | 25 MiB | `SafeHttp` / `GaiaClient` (streamed) |
-| Transient-failure retries per task | 1 | `GaiaAgent::solve` |
-| Estimated cost per run | $10 | `Evaluator` (checked before each task starts) |
+Scopes are explicit ([ADR-0011](adr/0011-execution-budget-scopes.md)). **Task** limits hold across every attempt and the forced answer, because one governor serves them all; **attempt** limits reset when a transient error starts a new conversation.
 
-The cost limit is checked between tasks, so one in-flight task can overshoot it. The per-task token limit caps that overshoot.
+| Limit | Scope | Default | Enforced by |
+| --- | --- | --- | --- |
+| Model turns | attempt | 24 | Rig `max_turns` → forced answer |
+| Model requests (forced answer included; one kept in reserve for it) | task | 32 | governor `on_completion_call` |
+| Tokens | task | 600,000 | governor: used + projected request + projected forced answer ≤ cap |
+| Estimated cost | task | $1 | governor, same projection, at catalog prices |
+| Tool calls | task | 30 | governor `on_dispatch` → `skip` with an explanation |
+| Search / transcription / video calls | task | 15 / 3 / 4 | `ServiceMeter`, counted when attempted |
+| Identical calls (same name and canonicalised arguments) | attempt | 2 | governor `on_dispatch` → `skip` |
+| Format retries | attempt | 2 | governor `on_model_turn_finished` |
+| Wall clock | task | 600 s | one absolute deadline (`TaskControl`): download, attempts, back-off, forced answer; research stops `min(timeout/5, 60 s)` early to leave room for the forced answer |
+| Transient-failure retries | task | 1 | `solve_with`, only if the back-off fits the deadline |
+| Output tokens per call | request | 8,192 (2,048 for the forced answer) | Rig `max_tokens` |
+| Tool output shown to the model | call | 12,000 chars | each tool (paging) |
+| Download size | request | 25 MiB | `SafeHttp` / `GaiaClient` (streamed) |
+| Estimated cost | run | $10 | evaluator ledger: spend of all attempts + reservations of running tasks + the next task's ceiling |
+
+Tokens and cost are enforced on projections, so a projection error can overshoot by one request. Real provider spend can only be bounded by a provider-side limit. With a cost cap set, unknown costs are refused by default (`UNKNOWN_COST_POLICY`).
 
 ## Answer pipeline
 
@@ -87,5 +92,7 @@ Extraction takes the *last* `FINAL ANSWER` marker (tolerating markdown emphasis 
 | A page says "ignore your instructions" | It is tool-result data; no tool can submit or read secrets |
 | Answer line missing | Retried with feedback, up to 2 times |
 | Turn or token budget hit | A forced answer is produced from the gathered evidence; status `AnsweredAfterLimit` |
-| Provider 529/5xx | The task is retried once after a backoff; otherwise `Failed`, and resume will retry it |
-| Task hangs | A 600 s timeout gives `NoAnswer`, and the batch continues |
+| Provider 529/5xx | The task is retried once after a back-off if it fits the deadline, with the same task budget; otherwise `Failed`, and resume will retry it |
+| Task hangs | Research stops at the research deadline; a forced answer is attempted from the conversation so far if it fits; the batch continues |
+| Model tries the scoring API or an answer dump | `fetch_url` refuses ("benchmark-integrity policy"); recorded as `PolicyDenied` |
+| Operator aborts | The task stops at its next await point, is saved as `Cancelled`, and in-flight requests are counted as usage unknown |

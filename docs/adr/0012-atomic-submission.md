@@ -1,0 +1,21 @@
+# ADR-0012 — Atomic, candidate-bound submission
+
+- **Status:** Accepted (2026-11-26, independent review P1-04); amends the submission part of ADR-0006
+- **Context:**
+  - Submission checked for an existing record and then wrote one, so two submitters (two tabs, or the web UI and the CLI) could both POST.
+  - An HTTP 500 was treated as "nothing recorded".
+  - The reviewed page and the sent payload were built separately.
+- **Decision:**
+  - An immutable **candidate**, with a SHA-256 over the run id, username, code URL, answers, experiment fingerprint and result identities, is what the human approves.
+  - `submit` takes the run's `flock`, rebuilds the candidate, refuses on any digest change, and creates `submissions/<n>.json` (`Pending`) by `hard_link` from a complete temporary file, which fails if the record exists.
+  - One POST. The outcome is classified by what it proves: `NotSent` and `Rejected` mean not recorded; `Uncertain` and `Pending` mean unknown.
+  - Only proven-unrecorded outcomes allow a new attempt without an explicit override naming the previous attempt.
+- **Alternatives:**
+  - SQLite with a transaction: also correct, but a dependency for one row per run.
+  - A process mutex: insufficient across processes.
+  - Automatic retry after uncertainty: could double-submit.
+- **Consequences:**
+  - At most one acquisition per decision, and an uncertain outcome is never repeated automatically.
+  - **Exactly-once delivery is impossible** without an idempotency key in the scoring API.
+  - Locks assume a local filesystem.
+- **References:** [17 § P1-04](../17-independent-review-and-remediation.md#p1-04--atomic-submission-acquisition), [18 § 4–5](../18-lessons-from-independent-review.md), `src/eval/submission.rs`.

@@ -2,18 +2,34 @@
 
 ## Concepts
 
-- A **run** is a frozen list of questions plus the model and settings, stored as `data/runs/<run_id>/run.json`. Run ids look like `20261126T193000Z-a1b2c3`: sortable and validated before any file system use.
-- A **task result** (`tasks/<task_id>.json`) is written atomically once the task finishes. It holds the answer, raw answer, final message, status, error, timings, tokens, estimated cost, call counts, attempts and the full trace.
-- **Resume** re-runs every question with no result, or with a `Failed` result. `Answered`, `AnsweredAfterLimit` and `NoAnswer` results are kept; they are outcomes, not crashes. To re-try them, start a new run.
-- **Completion is not accuracy.** The summary counts answered tasks; only the scoring API knows which answers are correct. Never infer correctness from anything else.
+- A **run** is a frozen list of questions, stored as `data/runs/<run_id>/run.json`, together with the **experiment identity** fixed at first execution (model, generation settings, prompt hash, tools and their configuration, per-task limits, integrity-policy hash, app and Rig versions, source commit) and the size and hash of the full question set it was drawn from. Run ids look like `20261126T193000Z-a1b2c3`: sortable and validated before any file system use.
+- An **attempt** (`attempts/<task_id>.<n>.json`) is one execution of a task by the runner. It is append-only and never overwritten, failed and cancelled attempts included.
+- A **task result** (`tasks/<task_id>.json`) is the effective (latest) attempt. It holds the answer, raw answer, final message, status, error, timings, tokens, `accounting` (model requests, requests without usage, secondary-service calls, estimated costs, completeness), `sources` and the full trace.
+- **Resume** re-runs every question with no result, or whose result is `Failed` or `Cancelled`. `Answered`, `AnsweredAfterLimit` and `NoAnswer` are outcomes, not crashes, and are kept. A resume is **refused** if the configuration's fingerprint differs from the recorded one, or (unless `--allow-source-change`) if the source revision differs. It is also refused if a submission of the run may have been recorded.
+- **Definitions** (so that none of these is mistaken for another):
+
+  | Term | Meaning |
+  | --- | --- |
+  | benchmark questions | served by `GET /questions` when the run was created |
+  | selected | the questions in this run |
+  | finished | selected questions with a persisted result |
+  | answered | results with an answer to submit (`Answered` + `AnsweredAfterLimit`) |
+  | completion rate | answered / selected; **not accuracy** |
+  | benchmark coverage | answered / benchmark questions |
+  | `Completed` (run status) | every selected question has a persisted, non-cancelled result; says nothing about answers or correctness |
+  | correct, score | only from the scoring API, shown verbatim (see below) |
 
 ## Runner behaviour
 
-- Tasks run with `EVAL_CONCURRENCY` (default 2) using `buffer_unordered`. Results are saved as they arrive.
-- **Cancellation** (Ctrl-C, or the web Cancel button): no new task starts; in-flight tasks are dropped and *not* saved, so resume re-runs them. A second Ctrl-C exits immediately.
-- **Cost budget:** before a task starts, the estimated cost of the run so far (including earlier sessions of the same run) is compared with `MAX_COST_USD_PER_RUN`. Once it is exceeded, the run ends as `BudgetExhausted`, which can be resumed after you raise the budget.
-- **Restart safety:** `serve` marks runs left in `Running` as `Interrupted`.
+- **One executor.** The runner holds the run's `flock` for the whole run; a second process gets "run is being executed or submitted by another process".
+- Tasks run with `EVAL_CONCURRENCY` (default 2) using `buffer_unordered`. Each task has one absolute deadline (`AGENT_TASK_TIMEOUT_SECS`) covering its attachment download too. Results are saved as they arrive: the attempt record first, then the effective result.
+- **Cost admission.** With `MAX_COST_USD_PER_RUN`, a task starts only if *known spend of every attempt so far* (failed and cancelled ones included, across resumes) + *reservations of running tasks* + *this task's ceiling* (`MAX_COST_USD_PER_TASK`, default $1) fits. Otherwise the run ends `BudgetExhausted` (resumable with a larger cap). Requests that never reported usage are charged a conservative one-request estimate under the default `refuse` policy. If the model or an enabled paid service has no price, the run does not start under `refuse`.
+- **Stop** (first Ctrl-C, web "Stop"): no new task starts; running tasks finish within their deadlines and are saved; status `Cancelled`.
+- **Abort** (second Ctrl-C, web "Abort now"): running tasks are interrupted at their next await point and **saved** as `Cancelled`, with in-flight requests counted as "usage unknown" (they may still be billed); status `Aborted`. A third Ctrl-C exits without saving.
+- **Storage failure:** if a result cannot be saved, no new task starts, the run ends `StorageFailed` with a note, and the command fails with the error. Fix the storage, then resume.
+- **Statuses:** `Created`, `Running`, `Completed`, `Cancelled`, `Aborted`, `BudgetExhausted`, `Interrupted` (found at startup with no live holder of the lock), `Incomplete`, `StorageFailed`. All except `Completed` are resumable.
 - An attachment download failure is recorded as a `Failed` task, and no model call is made.
+- **Logs** record task id, status, `has_answer`, timings and counts, never answers.
 
 ## Commands
 
@@ -42,12 +58,14 @@ cargo run -- evaluate --limit 3 --label smoke
 cargo run -- evaluate --task-id ID1 --task-id ID2
 cargo run -- evaluate --all --label full
 cargo run -- resume --run-id 20261126T193000Z-a1b2c3
-cargo run -- runs
+cargo run -- resume --run-id 20261126T193000Z-a1b2c3 --allow-source-change   # recorded in the manifest
+cargo run -- runs                                                             # also lists unreadable runs
 cargo run -- results --run-id 20261126T193000Z-a1b2c3
 cargo run -- results --run-id 20261126T193000Z-a1b2c3 --task-id <ID>        # timeline
 cargo run -- results --run-id 20261126T193000Z-a1b2c3 --json > run.json      # export
-cargo run -- submit --run-id 20261126T193000Z-a1b2c3 --dry-run               # writes submission-preview.json
-cargo run -- submit --run-id 20261126T193000Z-a1b2c3 --confirm               # asks you to type the username
+cargo run -- submit --run-id 20261126T193000Z-a1b2c3                         # dry run: prints the candidate and its digest
+cargo run -- submit --run-id 20261126T193000Z-a1b2c3 --confirm --candidate <DIGEST>   # sends exactly that candidate; type the username
+cargo run -- submit --run-id … --confirm --candidate <DIGEST> --override-previous 1   # only after checking the leaderboard
 cargo run -- serve                                                            # web app
 ```
 
@@ -65,18 +83,40 @@ Answer: …   (raw: …)
 
 ## Submission safety
 
-See [07-gaia-api](07-gaia-api.md) and `src/eval/submission.rs`. The `submission.json` state machine:
+See [07-gaia-api](07-gaia-api.md), `src/eval/submission.rs` and [ADR-0012](adr/0012-atomic-submission.md).
+
+1. **Prepare** an immutable candidate from a run that is not executing. Its digest covers the run id, username, code URL, every answer, the experiment fingerprint and the identity of every result.
+2. **Review** the exact candidate (web page or dry run). Approval names its digest.
+3. **Acquire.** `submit` takes the run lock, rebuilds the candidate and refuses if the digest changed, then creates `submissions/<n>.json` in state `Pending` with create-exclusive semantics.
+4. **Send once** and record what the outcome proves.
 
 ```mermaid
 stateDiagram-v2
-  [*] --> Pending: written before POST
-  Pending --> Succeeded: 200 + ScoreResponse
-  Pending --> Failed: 4xx/5xx with a body
-  Pending --> Uncertain: timeout / connection lost / unreadable response
-  Failed --> Pending: may submit again
-  Succeeded --> Pending: only with --force-resubmit
-  Uncertain --> Pending: only with --force-resubmit (check the leaderboard first)
+  [*] --> Pending: created exclusively before the POST
+  Pending --> Succeeded: 2xx + readable ScoreResponse
+  Pending --> Rejected: 4xx (nothing recorded, per the API contract)
+  Pending --> NotSent: connection never established
+  Pending --> Uncertain: timeout, lost connection, 5xx, 3xx, unreadable 2xx
+  Rejected --> [*]: a new attempt n+1 may be made
+  NotSent --> [*]: a new attempt n+1 may be made
+  Succeeded --> [*]: attempt n+1 only with an explicit override naming n
+  Uncertain --> [*]: attempt n+1 only with an explicit override naming n
+  Pending --> [*]: found after a crash = unknown; override required
 ```
+
+**What this guarantees:** at most one acquisition per decision, no automatic repeat of an uncertain request, and the payload sent is the payload reviewed. **What it cannot:** exactly-once delivery, since the API has no idempotency key.
+
+### Reading the scoring response
+
+The response's `score`, `correct_count` and `total_attempted` are shown **verbatim**. The API documents no unit or formula for `score`, and the scoring source is not public. Alongside them:
+
+- correct / benchmark questions, where the benchmark size comes from `GET /questions`, not a constant;
+- correct / total attempted;
+- coverage: answers submitted / benchmark questions;
+- which of these, if any, matches the server's `score`;
+- warnings for contradictions (for example, more correct than attempted).
+
+Per-question correctness cannot be derived from these aggregates and is never attempted.
 
 ## Experiments
 

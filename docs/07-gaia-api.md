@@ -25,4 +25,6 @@ Notes:
 - `submitted_answer` accepts string, integer or number. We always send strings, which keeps exactly what the model wrote, such as `"89706.00"`, which a float would turn into `89706`.
 - `agent_code` must be at least 10 characters. We additionally require `https://huggingface.co/spaces/...`.
 - The client disables redirects: the scoring host is fixed, and following a redirect could send the submission elsewhere.
-- **This API is never exposed to the model.** Only the CLI, the runner and the web handlers call it.
+- **This API is never exposed to the model.** Only the CLI, the runner and the web handlers call it. General research tools cannot reach it either: the integrity policy refuses the configured scoring origin and the course host, directly and through redirects.
+- **Submission outcomes** are classified by what they prove: a connection never made is `NotSent`; a 4xx is `Rejected` (not recorded); a timeout, lost connection, 5xx (the schema documents 500 as "failed to update dataset", which may follow a write), 3xx or unreadable 2xx is `Uncertain`. Only `NotSent` and `Rejected` allow another attempt without an explicit override.
+- **`score`** has no documented unit or formula, and the server source is not public. It is shown verbatim next to ratios with explicit denominators (see [08](08-evaluation-framework.md#reading-the-scoring-response)).

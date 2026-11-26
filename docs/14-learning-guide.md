@@ -112,9 +112,9 @@ final: It is noon.
 
 **Run:** `cargo run -- questions` (free; live API)
 
-**Concepts:** typed `serde` structs mirror the OpenAPI schema (`#[serde(rename = "Level")]`). Reads retry; submission never retries automatically.
+**Concepts:** typed `serde` structs mirror the OpenAPI schema (`#[serde(rename = "Level")]`). Reads retry; submission never retries automatically. Classify each submission outcome by what it proves (not sent, rejected, uncertain, succeeded), and acquire the right to submit atomically: see `src/eval/submission.rs` and [18 § 4–5](18-lessons-from-independent-review.md).
 
-**Mistake:** treating a submission timeout as a failure and retrying, which can create duplicates.
+**Mistakes:** treating a submission timeout or a 500 as "not recorded" and retrying, which can create duplicates; checking "already submitted?" and then writing, which two processes can both pass.
 
 **Exercise:** write a wiremock test for `random_question`.
 
@@ -142,7 +142,7 @@ final: It is noon.
 
 **Read:** `src/net.rs`; `src/sandbox.rs`; [10-security](10-security-and-threat-model.md).
 
-**Concepts:** put limits where the model cannot negotiate them: the DNS resolver, the redirect policy, the byte counter, wasmtime fuel and memory limits, the governor.
+**Concepts:** put limits where the model cannot negotiate them: the DNS resolver, the redirect policy, the integrity policy, the byte counter, wasmtime fuel, memory and per-store deadlines, the governor. Then check that each limit has the right **scope** (attempt, task, run) and survives retries, concurrency and cancellation ([18](18-lessons-from-independent-review.md)).
 
 **Run:** `cargo test net`, then `scripts/fetch-python-wasm.sh && cargo test sandbox`
 
@@ -164,11 +164,11 @@ final: It is noon.
 
 **Read:** `src/eval/runner.rs`, `store.rs`.
 
-**Concepts:** `buffer_unordered(n)` for bounded concurrency; `CancellationToken`; atomic writes (write a temp file, then rename); resume means "a result file exists and is not Failed".
+**Concepts:** `buffer_unordered(n)` for bounded concurrency; two cancellation tokens (stop vs abort) and why `select!` on a task future loses its state; atomic and durable writes (unique temporary, `fsync`, rename, directory `fsync`); append-only attempts; an experiment fingerprint compared on resume; cost reservations for concurrent tasks. Run `cargo test --test evaluation` and `cargo test --test budget`.
 
 **Run:** `cargo test --test evaluation`
 
-**Exercise:** add a `--retry-no-answer` flag to resume.
+**Exercise:** add a `--retry-no-answer` flag to resume. It must record new attempts, not overwrite old ones, and it must keep the experiment identity check.
 
 ## 12. Adding observability
 
@@ -215,3 +215,22 @@ Ideas, in order of expected value per dollar:
 5. Record runs with `rig-cassette` to replay prompts after changes.
 
 Measure completion rate, tool failure rate and cost locally. **Submit only when you would be happy with the score as final.**
+
+## 16. Learning from an independent review
+
+**Read:** [18-lessons-from-independent-review](18-lessons-from-independent-review.md), then [17](17-independent-review-and-remediation.md) and the guarantee register in [09](09-deterministic-vs-probabilistic.md#guarantee-register).
+
+**Concepts:**
+- Budgets need scopes and lifetimes.
+- Deadlines compose by `min`; timeouts compose by addition.
+- Cancellation does not stop remote work.
+- Check-then-act is not atomic.
+- Exactly-once needs the remote side's help.
+- Identity must be compared, not just recorded.
+- An unverified security claim is not yet a claim.
+
+**Run:** `scripts/check.sh`, the full offline gate with the sandbox required.
+
+**Exercise:** pick one guarantee from the register (G1–G20). Write a test that would fail if its *enforcer* were removed. Then remove the enforcer temporarily and watch the test fail.
+
+**Check yourself:** why did the race in P1-04 never reproduce, and why is that not evidence that it was harmless?

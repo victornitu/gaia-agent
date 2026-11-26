@@ -82,17 +82,18 @@ sequenceDiagram
   participant A as GaiaAgent
   U->>E: evaluate --all
   E->>G: GET /questions
-  E->>S: create run (manifest: questions, model, limits)
+  E->>S: create run (questions, benchmark size, experiment identity)
+  E->>S: take run lock; check identity, cost policy, prior submissions
   loop each pending task, N concurrently
-    E->>E: cancelled? cost budget left?
-    E->>G: GET /files/{task_id} (if any)
-    E->>A: solve(question, attachment)
-    A-->>E: TaskResult (answer, trace, usage, cost)
-    E->>S: save tasks/{task_id}.json (atomic)
+    E->>E: stopped? aborted? storage ok? spend + reservations + ceiling ≤ cap?
+    E->>G: GET /files/{task_id} (if any, within the task deadline)
+    E->>A: solve_with(question, attachment, deadline, abort)
+    A-->>E: TaskResult (answer, trace, accounting, sources)
+    E->>S: create attempts/{task}.{n}.json, then replace tasks/{task}.json
   end
-  E->>S: status = Completed | Cancelled | BudgetExhausted
+  E->>S: status = Completed | Cancelled | Aborted | BudgetExhausted | Incomplete | StorageFailed
   U->>U: review results / inspector
-  U->>E: submit --confirm (separate, explicit)
+  U->>E: submit (dry run → candidate digest), then submit --confirm --candidate DIGEST
 ```
 
 ## The Rig tool-calling loop
@@ -159,11 +160,11 @@ sequenceDiagram
   W->>W: verify ID token: signature (JWKS), iss, aud, exp, nonce
   W->>W: rotate session id; store preferred_username
   Note over W: authorization = username ∈ ADMIN_USERS
-  B->>W: POST /runs/{id}/submit (CSRF token, checkbox, typed username)
-  W->>W: build + validate payload; refuse if a prior submission is pending/uncertain/succeeded
-  W->>W: write submission.json state=Pending
+  B->>W: POST /runs/{id}/submit (CSRF token, candidate digest, checkbox, typed username)
+  W->>W: take run lock; rebuild candidate; refuse if the digest changed or a prior attempt may be recorded (unless overridden by number)
+  W->>W: create submissions/{n}.json state=Pending (exclusive)
   W->>HF: POST /submit (once, 120 s)
-  W->>W: Succeeded | Failed | Uncertain
+  W->>W: Succeeded | Rejected | NotSent | Uncertain
 ```
 
 ## Trust boundaries
@@ -188,6 +189,7 @@ The model sees the preamble, the question, the attachment (or a note about it) a
 
 ## Data, control and error flow
 
-- **State.** A run lives in `data/runs/<run_id>/`. The run manifest freezes the question set and settings, and each task result is written once, atomically. Web-session state lives in memory, so a restart signs everyone out. The active job lives in a `Mutex<Option<Job>>`, so only one runs at a time.
-- **Errors** are typed per layer (`NetError`, `GaiaError`, `ToolError`, `PromptError`, `StoreError`, `SubmissionError`, `AppError`). Tool errors become model-visible feedback, not failures. Provider errors fail a task, after one retry if they are transient (`ProviderError::is_retryable`). A failed task never stops the batch. Store errors surface to the operator.
-- **Lifecycle of a run:** `Created → Running → Completed | Cancelled | BudgetExhausted`, plus `Interrupted` (detected at startup). Every state except `Completed` can be resumed, and resuming re-runs missing and `Failed` tasks.
+- **State.** A run lives in `data/runs/<run_id>/`. The manifest freezes the question set and the experiment identity. Attempts are append-only; the effective result per task is replaced atomically. A run's `flock` makes one process at a time its executor or submitter. Web-session state lives in memory, so a restart signs everyone out. The active job lives in a `Mutex<Option<Job>>`, so only one runs at a time per server.
+- **Budgets** have three scopes: run (the ledger in the evaluator), task (one governor, one service meter, one absolute deadline) and attempt (Rig `max_turns`, duplicate detection, format retries). See [ADR-0011](adr/0011-execution-budget-scopes.md).
+- **Errors** are typed per layer (`NetError`, `GaiaError`, `ToolError`, `PromptError`, `StoreError`, `EvalError`, `SubmissionError`, `AppError`). Tool errors and policy denials become model-visible feedback, not failures. Provider errors fail a task after a retry if they are transient (`PromptError::Provider` or `PromptError::Report` marked retryable) and the retry fits the deadline. A failed task never stops the batch; a storage error does.
+- **Lifecycle of a run:** `Created → Running → Completed | Cancelled | Aborted | BudgetExhausted | Incomplete | StorageFailed`, plus `Interrupted` (detected at startup when no live process holds the lock). Every state except `Completed` can be resumed under the same experiment identity, and resuming re-runs missing, `Failed` and `Cancelled` tasks.

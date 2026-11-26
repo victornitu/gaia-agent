@@ -116,16 +116,20 @@ Rust concepts at work here:
 
 | Hook | Our use | Actions used |
 | --- | --- | --- |
-| `on_completion_call` | Stop when the token budget is spent | `continue_run`, `stop(reason)` |
+| `on_completion_call` | Admit or refuse the next request against the task's model-call, token and cost budgets (projected from the previous request, with a reserve for the forced answer); snapshot `event.history` so a forced answer is possible after a timeout | `continue_run`, `stop(reason)` |
 | `on_dispatch` | Count tool calls, skip duplicates and calls over budget, record arguments | `proceed`, `skip(reason)` |
-| `on_outcome` | Record usage, visible text and tool results for the trace | `proceed` |
+| `on_outcome` | Record usage (and requests that reported none), visible text, tool results, and refusals as `PolicyDenied` | `proceed` |
 | `on_model_turn_finished` | A final turn without `FINAL ANSWER:` is sent back with feedback (max 2) | `continue_run`, `retry_with_feedback` |
 
 Ordering, observed in `examples/03_observing_hooks.rs`: for each turn, the completion's `on_outcome` fires, *then* the tool calls from that turn are dispatched.
 
 `skip(reason)` is much better than failing the run: the model receives `reason` as the tool result and adapts. `stop(reason)` ends the run with `PromptError::Cancelled`, which carries the history we then use for a forced-answer call.
 
-Rig also offers `on_model_select` (route turns to different models), `on_invalid_tool_call`, streaming deltas, a run `Scratchpad`, and OpenTelemetry GenAI spans. We keep hook state in the hook itself (`Arc<Mutex<RunState>>`) because each task has its own governor.
+Rig also offers `on_model_select` (route turns to different models), `on_invalid_tool_call`, streaming deltas, a run `Scratchpad`, and OpenTelemetry GenAI spans. We keep hook state in the hook itself (`Arc<Mutex<TaskState>>`). Each **task** has one governor, shared by every attempt and the forced-answer agent (both are built with `.add_hook(governor.clone())`), so budgets survive retries.
+
+**Error types worth knowing.** In 0.47 most provider failures surface as `PromptError::Report(ErrorReport)`, not `PromptError::Provider`. Classify retryability with `report.is_retryable()`. An earlier version of this project checked only `Provider`, so it never retried anything.
+
+**Testing against the real wire.** `ConnectOptions::base_url` points a catalog model at a local mock server. The provider's real encoder and decoder, catalog prices and usage are then exercised offline (`tests/common::anthropic_at`). `ConnectOptions::http` accepts a custom client. Rig's default client (`rig-reqwest`) already follows redirects itself and sends only harmless headers cross-origin.
 
 ## 7. Structured output
 

@@ -56,3 +56,53 @@ A chronological record of the work, kept unsanitised. All entries are from 2026-
 ### Outcome
 
 The implementation, tests, container and documentation are complete. **No live benchmark run and no official score** exist yet; see [13-benchmark-results](13-benchmark-results.md).
+
+---
+
+## Remediation session (independent review)
+
+Same day, a second session. An independent static review (ChatGPT) of `d7a155d` reported 4 P1, 5 P2 and 5 security findings. Each was verified before anything was changed. The tracker is [17](17-independent-review-and-remediation.md); the lessons are [18](18-lessons-from-independent-review.md).
+
+### Baseline
+
+- The branch was already on the Hugging Face remote (pushed by the owner); the working tree was clean, and there were still no credentials.
+- This time, **all 84 tests ran**, including the five sandbox tests. The permission policy that blocked them in the first session did not intervene.
+
+### Reproducing before fixing
+
+A throwaway test file ran the findings against the unfixed code:
+- **P2-03:** the extractor panicked on `İ`.
+- **P1-03:** a second interpreter was killed by the first one's timer after 1 s.
+- **S-03:** the Brave key reached a redirect target.
+- **P1-04:** the submission race did *not* reproduce in 40 threaded iterations (a microsecond window), so it is recorded as confirmed by code only.
+- **P1-01:** could not be shown at all. The retry never happened. Digging into *why* found **N-01**: Rig 0.47 reports provider failures as `PromptError::Report`, which our classifier ignored. The retry path, and with it the budget reset the reviewer found, was dead code that the obvious fix would have brought to life.
+
+### Decisions taken while fixing
+
+- **Budgets.** A task-scoped governor (not a per-attempt one), one absolute deadline, and a reserve for the forced answer *inside* the envelope. The forced answer now goes through the same governor; it no longer has its own clock.
+- **Projections, not reservations, per request.** The governor admits a request if used + projected request + projected forced answer fits. A full two-phase ledger was rejected as heavier than the requirement.
+- **Unknown costs refuse by default.** This is user-visible friction: an operator with a Tavily key must now state a per-call price estimate. That is the point: the old default silently counted search as free.
+- **Sandbox.** Wasmtime's documented pattern: a shared ticker plus a per-store callback. Engine-per-run was rejected (seconds of compilation per call).
+- **Submission.** `hard_link` for create-exclusive records, plus `flock` for the run, instead of SQLite: same guarantee, no new dependency. Rust 1.89+ `File::try_lock` made `flock` a standard-library call.
+- **Experiment identity.** The source commit is compared separately from the configuration fingerprint. Otherwise every commit during development would make every run incompatible. A source change is allowed only explicitly, and recorded.
+- **OIDC tests** need a signing key. A committed test key would be a private key in a public repository and could trip Hugging Face's secret scanning, so the tests generate one per run (an `rsa` dev-dependency already in the tree).
+
+### Things that went wrong in this session
+
+- My first scenario for "a retry cannot reset token usage" was wrong: attempt 1 used so many tokens that the budget stopped it before the transient error. The test failed for the wrong reason. I redesigned it so the cap admits a fresh attempt but not one carrying the earlier usage, which is exactly the difference under test.
+- Several existing tests changed meaning, not just shape. SSRF refusals are now `PolicyDenied`, not failed tool results. A timeout now produces a forced answer from the gathered evidence instead of `NoAnswer`. Each change was made deliberately and the tests updated to the new contract; none was loosened to pass.
+- **The first Linux container test run failed to link** (memory in the Docker VM). My command piped cargo's output through `grep` without `pipefail`, so it reported exit 0. I noticed the link errors in the output and re-ran properly (`-j 2`, no debug info, exit status captured): 160 passed. The lesson from the first session (gate with `&&`) applies to pipes too.
+- **The amd64 smoke script** died on `status=$?`, because `status` is read-only in zsh. The image had built; the smoke test was re-run separately.
+- **I wrote an unverified claim into the docs, then corrected it.** I wrote that the course "does not state" 30% as a certificate threshold, after reading only the hands-on page. The introduction page does state it ("score 30% or higher on the benchmark"). What is genuinely unverified is which API field that refers to.
+- I also caught myself giving a specific per-call Tavily price in a document as if verified, and replaced it with "your estimate".
+
+### Findings beyond the review
+
+- **N-01:** transient errors were never retried.
+- **N-02:** startup recovery marked runs of *live* processes as interrupted.
+- **N-03:** temporary file names shared per process.
+- **S-06:** `cargo deny` showed `evalexpr` (AGPL-3.0-only) and `shakmaty` (GPL-3.0-or-later) under an Apache-2.0 crate. That is a licensing decision for the owner, not something to "fix" silently.
+
+### Outcome
+
+All confirmed P1 and P2 findings are resolved. 160 tests pass on macOS arm64 and Linux arm64. The arm64 and amd64 images build and pass smoke tests. Still no live run, no deployment, no submission: those need credentials and owner approval.
