@@ -1,0 +1,41 @@
+:root { --bg:#f7f7f5; --fg:#1d1d1b; --muted:#6b6b66; --card:#fff; --line:#e3e2dc; --accent:#b7410e; --ok:#1f7a3a; --bad:#b42318; --warn:#9a6700; }
+@media (prefers-color-scheme: dark) { :root { --bg:#151514; --fg:#ecebe6; --muted:#a3a29b; --card:#1f1f1d; --line:#33322e; --accent:#f0884f; --ok:#4cc47a; --bad:#ff7b72; --warn:#e3b341; } }
+* { box-sizing: border-box; }
+body { margin:0; background:var(--bg); color:var(--fg); font:15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+header.top { display:flex; gap:24px; align-items:center; padding:12px 24px; border-bottom:1px solid var(--line); background:var(--card); flex-wrap:wrap; }
+.brand { font-weight:700; color:var(--fg); text-decoration:none; } .brand span { color:var(--muted); font-weight:400; margin-left:6px; }
+nav a { margin-right:16px; color:var(--fg); text-decoration:none; } nav a:hover { color:var(--accent); }
+.who { margin-left:auto; display:flex; gap:12px; align-items:center; }
+main { max-width:1200px; margin:0 auto; padding:24px; } main.narrow { max-width:640px; }
+footer { color:var(--muted); font-size:13px; text-align:center; padding:24px; }
+h1 { font-size:26px; margin:8px 0 12px; } h2 { font-size:18px; margin:0 0 8px; } h3 { font-size:15px; margin:16px 0 6px; }
+.lead { font-size:17px; color:var(--muted); max-width:860px; }
+.grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(300px, 1fr)); gap:16px; margin:16px 0; }
+.card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px; margin:12px 0; }
+.notice { border-color:var(--accent); }
+.big { font-size:20px; font-weight:600; margin:4px 0; }
+.muted { color:var(--muted); } .ok { color:var(--ok); font-weight:600; } .bad { color:var(--bad); font-weight:600; } .warn { color:var(--warn); font-weight:600; }
+table { width:100%; border-collapse:collapse; background:var(--card); border:1px solid var(--line); border-radius:10px; overflow:hidden; }
+th, td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+th { font-size:13px; color:var(--muted); font-weight:600; }
+table.plain { border:0; background:transparent; } table.plain td { border:0; padding:3px 8px 3px 0; }
+td.question { max-width:520px; }
+tr.pending td { color:var(--muted); }
+code { font:13px ui-monospace, SFMono-Regular, Menlo, monospace; background:rgba(127,127,127,.12); padding:1px 5px; border-radius:4px; }
+pre { white-space:pre-wrap; word-break:break-word; font:13px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; background:rgba(127,127,127,.08); padding:10px; border-radius:6px; max-height:420px; overflow:auto; margin:6px 0 0; }
+blockquote.question { margin:0 0 12px; padding:10px 14px; border-left:4px solid var(--accent); background:var(--card); }
+button, a.button { font:inherit; padding:6px 14px; border-radius:7px; border:1px solid var(--line); background:var(--card); color:var(--fg); cursor:pointer; text-decoration:none; display:inline-block; }
+button:hover, a.button:hover { border-color:var(--accent); }
+button.primary, a.button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+button.danger { color:var(--bad); }
+button.link { border:0; background:none; color:var(--accent); padding:0; }
+form.inline { display:inline; }
+.actions { display:flex; gap:10px; flex-wrap:wrap; margin:12px 0; } .actions form { margin:0; }
+.stack { display:flex; flex-direction:column; gap:10px; align-items:flex-start; }
+input[type=text], input[type=number] { font:inherit; padding:4px 8px; border:1px solid var(--line); border-radius:6px; background:var(--bg); color:var(--fg); }
+input[type=number] { width:70px; }
+ol.timeline { list-style:none; padding:0; margin:0; }
+ol.timeline li { border-left:3px solid var(--line); padding:6px 0 10px 14px; margin-left:6px; }
+ol.timeline li.model { border-color:#6e56cf; } ol.timeline li.call { border-color:var(--accent); } ol.timeline li.result { border-color:var(--ok); } ol.timeline li.error { border-color:var(--bad); }
+.when { font-size:12px; color:var(--muted); } .title { font-weight:600; }
+@media (max-width: 700px) { main { padding:16px; } th, td { padding:6px; } td.question { max-width:none; } }

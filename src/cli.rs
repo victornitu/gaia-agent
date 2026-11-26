@@ -1,0 +1,722 @@
+//! Command-line interface.
+
+use std::io::Write as _;
+use std::sync::Arc;
+
+use anyhow::{Context, bail};
+use clap::{Args, Parser, Subcommand};
+use tokio_util::sync::CancellationToken;
+
+use crate::agent::TaskResult;
+use crate::agent::governor::TraceEvent;
+use crate::app::App;
+use crate::config::{AuthMode, Config};
+use crate::eval::runner::{Progress, ProgressSink};
+use crate::eval::{submission, summarize};
+use crate::gaia::Question;
+
+#[derive(Parser)]
+#[command(
+    name = "gaia-agent",
+    version,
+    about = "A GAIA benchmark agent built with Rust and Rig",
+    long_about = "A GAIA benchmark agent built with Rust and Rig.\n\nConfiguration is read from the environment and from a .env file in the working directory. Run `gaia-agent doctor` first."
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Subcommand)]
+pub enum Command {
+    /// Check configuration, credentials (presence only) and connectivity.
+    Doctor,
+    /// List the benchmark questions (or one random question).
+    Questions {
+        /// Fetch one random question instead of all of them.
+        #[arg(long)]
+        random: bool,
+        /// Print raw JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Solve a single question and print the answer and trace.
+    Solve {
+        /// Task id from `gaia-agent questions`.
+        #[arg(long, conflicts_with = "random")]
+        task_id: Option<String>,
+        /// Solve a random question.
+        #[arg(long)]
+        random: bool,
+    },
+    /// Run the agent over several questions and save the results as a run.
+    Evaluate(EvaluateArgs),
+    /// Continue an interrupted, cancelled or budget-stopped run.
+    Resume {
+        #[arg(long)]
+        run_id: String,
+    },
+    /// List saved runs.
+    Runs,
+    /// Show a run's results, or one task's full trace.
+    Results {
+        #[arg(long)]
+        run_id: String,
+        /// Show the execution trace of this task.
+        #[arg(long)]
+        task_id: Option<String>,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Submit a run's answers to the scoring API (dry run by default).
+    Submit(SubmitArgs),
+    /// Start the web application.
+    Serve,
+}
+
+#[derive(Args)]
+pub struct EvaluateArgs {
+    /// Run every question.
+    #[arg(long, conflicts_with_all = ["limit", "task_id"])]
+    pub all: bool,
+    /// Run the first N questions.
+    #[arg(long)]
+    pub limit: Option<usize>,
+    /// Run these task ids (repeatable).
+    #[arg(long = "task-id")]
+    pub task_id: Vec<String>,
+    /// A label stored with the run.
+    #[arg(long)]
+    pub label: Option<String>,
+}
+
+#[derive(Args)]
+pub struct SubmitArgs {
+    #[arg(long)]
+    pub run_id: String,
+    /// Validate and save the payload without sending it (the default).
+    #[arg(long, conflicts_with = "confirm")]
+    pub dry_run: bool,
+    /// Actually send the submission. Updates the public leaderboard.
+    #[arg(long)]
+    pub confirm: bool,
+    /// Hugging Face username (default: HF_USERNAME / SPACE_AUTHOR_NAME).
+    #[arg(long)]
+    pub username: Option<String>,
+    /// Submit even if this run already has a pending, uncertain or successful submission.
+    #[arg(long)]
+    pub force_resubmit: bool,
+}
+
+pub async fn run(cli: Cli) -> anyhow::Result<()> {
+    let config = Config::from_env().context("invalid configuration")?;
+    let app = App::new(config)?;
+    match cli.command {
+        Command::Doctor => doctor(&app).await,
+        Command::Questions { random, json } => questions(&app, random, json).await,
+        Command::Solve { task_id, random } => solve(&app, task_id, random).await,
+        Command::Evaluate(args) => evaluate(&app, args).await,
+        Command::Resume { run_id } => resume(&app, &run_id).await,
+        Command::Runs => runs(&app),
+        Command::Results {
+            run_id,
+            task_id,
+            json,
+        } => results(&app, &run_id, task_id.as_deref(), json),
+        Command::Submit(args) => submit(&app, args).await,
+        Command::Serve => crate::web::serve(app).await,
+    }
+}
+
+fn check(ok: bool, label: &str, detail: impl std::fmt::Display) -> bool {
+    println!("{} {label:<22} {detail}", if ok { "✓" } else { "✗" });
+    ok
+}
+
+fn note(label: &str, detail: impl std::fmt::Display) {
+    println!("! {label:<22} {detail}");
+}
+
+async fn doctor(app: &App) -> anyhow::Result<()> {
+    let config = &app.config;
+    println!("gaia-agent {} (Rig 0.47.1)\n", env!("CARGO_PKG_VERSION"));
+    let mut ready = true;
+
+    let key_env = config.model_key_env();
+    let key_present = config.model.api_key.is_some();
+    ready &= check(
+        key_present,
+        "model credentials",
+        match key_env {
+            Some(name) if key_present => format!("{name} is set"),
+            Some(name) => format!("{name} is not set"),
+            None => format!(
+                "unknown vendor `{}`; set its key as Rig's catalog expects",
+                config.model.vendor()
+            ),
+        },
+    );
+    match app.agent() {
+        Ok(agent) => {
+            let model = &agent.model;
+            check(true, "model", &model.reference);
+            match &model.spec {
+                Some(spec) => {
+                    check(
+                        spec.tools,
+                        "tool calling",
+                        if spec.tools {
+                            "supported"
+                        } else {
+                            "NOT supported"
+                        },
+                    );
+                    check(
+                        spec.input.image,
+                        "image input",
+                        if spec.input.image {
+                            "supported"
+                        } else {
+                            "not supported"
+                        },
+                    );
+                    match model.describe_pricing() {
+                        Some(pricing) => check(true, "pricing (catalog)", pricing),
+                        None => check(
+                            false,
+                            "pricing (catalog)",
+                            "unknown: cost estimates disabled",
+                        ),
+                    };
+                }
+                None => note(
+                    "model catalog",
+                    "model not in Rig's catalog: capabilities and prices unknown",
+                ),
+            }
+        }
+        Err(error) => ready &= check(false, "model", format!("{error:#}")),
+    }
+
+    match &config.search {
+        Some(search) => check(true, "web search", search.provider),
+        None => check(
+            false,
+            "web search",
+            "not configured (TAVILY_API_KEY or BRAVE_SEARCH_API_KEY); the agent can still use Wikipedia and fetch_url",
+        ),
+    };
+    match &app.services.transcriber {
+        Some(transcriber) => check(true, "audio transcription", transcriber.describe()),
+        None => check(
+            false,
+            "audio transcription",
+            "not configured (OPENAI_API_KEY or GROQ_API_KEY)",
+        ),
+    };
+    match &app.services.video {
+        Some(video) => check(true, "video analysis", video.model()),
+        None => check(false, "video analysis", "not configured (GEMINI_API_KEY)"),
+    };
+    match (&app.services.python, &config.python_wasm) {
+        (Some(_), Some(path)) => check(true, "python sandbox", path.display()),
+        (None, Some(path)) => check(
+            false,
+            "python sandbox",
+            format!("{} failed to load", path.display()),
+        ),
+        _ => check(
+            false,
+            "python sandbox",
+            "disabled (run scripts/fetch-python-wasm.sh or set PYTHON_SANDBOX)",
+        ),
+    };
+    check(true, "tools", app.services.enabled_tools().join(", "));
+
+    match app.gaia.questions().await {
+        Ok(questions) => {
+            check(
+                true,
+                "scoring API",
+                format!("{} questions at {}", questions.len(), app.gaia.base_url()),
+            );
+        }
+        Err(error) => ready &= check(false, "scoring API", error),
+    }
+    let writable = std::fs::create_dir_all(app.store.root()).is_ok();
+    ready &= check(writable, "data directory", app.store.root().display());
+
+    match &config.gaia.username {
+        Some(username) => check(true, "submission username", username),
+        None => check(false, "submission username", "not set (HF_USERNAME)"),
+    };
+    match &config.gaia.agent_code_url {
+        Some(url) => check(true, "agent code URL", url),
+        None => check(false, "agent code URL", "not set (AGENT_CODE_URL)"),
+    };
+    let auth = match &config.web.auth {
+        AuthMode::HuggingFace => "Hugging Face OAuth".to_owned(),
+        AuthMode::LocalDev { user } => {
+            format!("LOCAL DEVELOPMENT as `{user}` (never use in a deployment)")
+        }
+        AuthMode::Disabled => "disabled: the web UI is read-only".to_owned(),
+    };
+    note("web authentication", auth);
+    note(
+        "web administrators",
+        if config.web.admins.is_empty() {
+            "none".to_owned()
+        } else {
+            config.web.admins.join(", ")
+        },
+    );
+    let limits = &config.limits;
+    note(
+        "limits",
+        format!(
+            "{} turns, {} tool calls, {} tokens and {}s per task; ${} per run; concurrency {}",
+            limits.max_turns,
+            limits.max_tool_calls,
+            limits.max_tokens_per_task,
+            limits.task_timeout.as_secs(),
+            limits
+                .max_cost_usd_per_run
+                .map_or("unlimited".to_owned(), |cost| format!("{cost:.2}")),
+            limits.concurrency
+        ),
+    );
+    println!(
+        "\n{}",
+        if ready {
+            "Ready."
+        } else {
+            "Not ready: fix the ✗ items marked above that you need."
+        }
+    );
+    Ok(())
+}
+
+async fn questions(app: &App, random: bool, json: bool) -> anyhow::Result<()> {
+    let questions = if random {
+        vec![app.gaia.random_question().await?]
+    } else {
+        app.gaia.questions().await?
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&questions)?);
+        return Ok(());
+    }
+    for question in &questions {
+        let file = question
+            .attachment_name()
+            .map(|name| format!(" [{name}]"))
+            .unwrap_or_default();
+        println!(
+            "{}  L{}{file}\n    {}\n",
+            question.task_id,
+            question.level.as_deref().unwrap_or("?"),
+            one_line(&question.question, 160)
+        );
+    }
+    println!("{} question(s)", questions.len());
+    Ok(())
+}
+
+async fn solve(app: &App, task_id: Option<String>, random: bool) -> anyhow::Result<()> {
+    let question = if random {
+        app.gaia.random_question().await?
+    } else {
+        let task_id = task_id.context("pass --task-id or --random")?;
+        find_question(app, &task_id).await?
+    };
+    let manifest = app.store.create(
+        &app.config.model.reference,
+        app.settings(),
+        vec![question.clone()],
+        Some("solve".to_owned()),
+    )?;
+    let evaluator = app.evaluator()?;
+    println!(
+        "Solving {} (run {})\n{}\n",
+        question.task_id, manifest.id, question.question
+    );
+    evaluator
+        .run(&manifest.id, CancellationToken::new(), None)
+        .await?;
+    let result = app
+        .store
+        .load_result(&manifest.id, &question.task_id)?
+        .context("no result was saved")?;
+    print_trace(&result);
+    Ok(())
+}
+
+async fn find_question(app: &App, task_id: &str) -> anyhow::Result<Question> {
+    app.gaia
+        .questions()
+        .await?
+        .into_iter()
+        .find(|question| question.task_id == task_id)
+        .with_context(|| format!("task {task_id} is not in the question set"))
+}
+
+async fn evaluate(app: &App, args: EvaluateArgs) -> anyhow::Result<()> {
+    let all = app.gaia.questions().await?;
+    let selected: Vec<Question> = if !args.task_id.is_empty() {
+        let missing: Vec<_> = args
+            .task_id
+            .iter()
+            .filter(|id| !all.iter().any(|q| &q.task_id == *id))
+            .collect();
+        if !missing.is_empty() {
+            bail!("unknown task ids: {missing:?}");
+        }
+        all.into_iter()
+            .filter(|question| args.task_id.contains(&question.task_id))
+            .collect()
+    } else if let Some(limit) = args.limit {
+        all.into_iter().take(limit).collect()
+    } else if args.all {
+        all
+    } else {
+        bail!("choose --all, --limit N or --task-id ID");
+    };
+    let manifest = app.store.create(
+        &app.config.model.reference,
+        app.settings(),
+        selected,
+        args.label,
+    )?;
+    println!(
+        "Run {} with {} question(s), model {}",
+        manifest.id,
+        manifest.questions.len(),
+        manifest.model
+    );
+    execute(app, &manifest.id).await
+}
+
+async fn resume(app: &App, run_id: &str) -> anyhow::Result<()> {
+    let manifest = app.store.load_manifest(run_id)?;
+    println!("Resuming run {} ({:?})", manifest.id, manifest.status);
+    execute(app, run_id).await
+}
+
+async fn execute(app: &App, run_id: &str) -> anyhow::Result<()> {
+    let evaluator = app.evaluator()?;
+    let cancel = CancellationToken::new();
+    let on_signal = cancel.clone();
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            eprintln!(
+                "\nCancelling: running tasks finish, no new tasks start. Press Ctrl-C again to abort."
+            );
+            on_signal.cancel();
+            if tokio::signal::ctrl_c().await.is_ok() {
+                std::process::exit(130);
+            }
+        }
+    });
+    let sink: ProgressSink = Arc::new(|event| match event {
+        Progress::Started { total, pending, .. } => println!("{pending} of {total} task(s) to run"),
+        Progress::TaskStarted { task_id } => println!("→ {task_id}"),
+        Progress::TaskFinished {
+            task_id,
+            status,
+            answer,
+        } => {
+            println!(
+                "← {task_id} {status:?}: {}",
+                answer.as_deref().unwrap_or("-")
+            );
+        }
+        Progress::Finished { status, .. } => println!("Run finished: {status:?}"),
+    });
+    let manifest = evaluator.run(run_id, cancel, Some(sink)).await?;
+    let results = app.store.load_results(run_id)?;
+    print_summary(&manifest.questions, &results);
+    println!(
+        "\nInspect: gaia-agent results --run-id {run_id}\nPrepare: gaia-agent submit --run-id {run_id} --dry-run"
+    );
+    Ok(())
+}
+
+fn runs(app: &App) -> anyhow::Result<()> {
+    let manifests = app.store.list()?;
+    if manifests.is_empty() {
+        println!("No runs yet. Start one with `gaia-agent evaluate --limit 3`.");
+    }
+    for manifest in manifests {
+        let done = app.store.load_results(&manifest.id)?.len();
+        let submitted = app
+            .store
+            .load_submission(&manifest.id)?
+            .map(|record| format!(" submission:{:?}", record.state))
+            .unwrap_or_default();
+        println!(
+            "{}  {:<16} {}/{} tasks  {}{}{}",
+            manifest.id,
+            format!("{:?}", manifest.status),
+            done,
+            manifest.questions.len(),
+            manifest.model,
+            manifest
+                .label
+                .map(|label| format!("  [{label}]"))
+                .unwrap_or_default(),
+            submitted
+        );
+    }
+    Ok(())
+}
+
+fn results(app: &App, run_id: &str, task_id: Option<&str>, json: bool) -> anyhow::Result<()> {
+    let manifest = app.store.load_manifest(run_id)?;
+    if let Some(task_id) = task_id {
+        let result = app
+            .store
+            .load_result(run_id, task_id)?
+            .context("no result for that task in this run")?;
+        if json {
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        } else {
+            print_trace(&result);
+        }
+        return Ok(());
+    }
+    let results = app.store.load_results(run_id)?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "manifest": manifest,
+                "summary": summarize(manifest.questions.len(), &results),
+                "results": results,
+            }))?
+        );
+        return Ok(());
+    }
+    println!(
+        "Run {} — {:?} — {}",
+        manifest.id, manifest.status, manifest.model
+    );
+    for result in &results {
+        println!(
+            "{}  {:<20} {:>6.1}s {:>3} tools  {}",
+            result.task_id,
+            format!("{:?}", result.status),
+            result.duration_ms as f64 / 1000.0,
+            result.tool_calls,
+            result.answer.as_deref().unwrap_or("-")
+        );
+    }
+    print_summary(&manifest.questions, &results);
+    Ok(())
+}
+
+fn print_summary(questions: &[Question], results: &[TaskResult]) {
+    let summary = summarize(questions.len(), results);
+    println!(
+        "\n{} of {} finished: {} answered, {} answered after a limit, {} without answer, {} failed",
+        summary.finished,
+        summary.total_questions,
+        summary.answered,
+        summary.answered_after_limit,
+        summary.no_answer,
+        summary.failed
+    );
+    println!(
+        "Completion rate {:.0}% (completion is not accuracy)",
+        summary.completion_rate * 100.0
+    );
+    println!(
+        "Tokens: {} in / {} out; estimated cost ${:.4}{}; mean {:.1}s per task; {} model calls, {} tool calls ({} skipped)",
+        summary.input_tokens,
+        summary.output_tokens,
+        summary.estimated_cost_usd,
+        if summary.cost_complete {
+            ""
+        } else {
+            " (incomplete: some prices unknown)"
+        },
+        summary.mean_duration_ms as f64 / 1000.0,
+        summary.model_calls,
+        summary.tool_calls,
+        summary.skipped_tool_calls
+    );
+    for (tool, (calls, failures)) in &summary.tool_reliability {
+        println!("  {tool:<16} {calls:>3} calls, {failures} failed");
+    }
+}
+
+fn print_trace(result: &TaskResult) {
+    println!(
+        "Task {}  status {:?}  model {}",
+        result.task_id, result.status, result.model
+    );
+    if let Some(attachment) = &result.attachment {
+        println!(
+            "Attachment: {} ({:?}, {} bytes)",
+            attachment.file_name, attachment.kind, attachment.size_bytes
+        );
+    }
+    println!("{}\n", result.question);
+    for event in &result.trace {
+        match event {
+            TraceEvent::ModelCall {
+                at_ms,
+                turn,
+                input_tokens,
+                output_tokens,
+                text,
+                tool_calls,
+            } => {
+                println!(
+                    "[{:>6.1}s] model turn {turn}: {} in / {} out tokens{}",
+                    *at_ms as f64 / 1000.0,
+                    input_tokens.unwrap_or(0),
+                    output_tokens.unwrap_or(0),
+                    if tool_calls.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", calls {}", tool_calls.join(", "))
+                    }
+                );
+                if let Some(text) = text {
+                    println!("           says: {}", one_line(text, 300));
+                }
+            }
+            TraceEvent::ToolCall {
+                at_ms, name, args, ..
+            } => {
+                println!(
+                    "[{:>6.1}s] → {name} {}",
+                    *at_ms as f64 / 1000.0,
+                    one_line(args, 200)
+                );
+            }
+            TraceEvent::ToolResult {
+                at_ms,
+                name,
+                ok,
+                output,
+                ..
+            } => {
+                println!(
+                    "[{:>6.1}s] ← {name} {}: {}",
+                    *at_ms as f64 / 1000.0,
+                    if *ok { "ok" } else { "ERROR" },
+                    one_line(output, 240)
+                );
+            }
+            TraceEvent::ToolSkipped {
+                at_ms,
+                name,
+                reason,
+                ..
+            } => {
+                println!(
+                    "[{:>6.1}s] ⊘ {name} skipped: {reason}",
+                    *at_ms as f64 / 1000.0
+                );
+            }
+            TraceEvent::FormatRetry { at_ms, turn } => {
+                println!(
+                    "[{:>6.1}s] ↺ turn {turn} lacked FINAL ANSWER; asked again",
+                    *at_ms as f64 / 1000.0
+                );
+            }
+            TraceEvent::BudgetStop { at_ms, reason } => {
+                println!("[{:>6.1}s] ■ stopped: {reason}", *at_ms as f64 / 1000.0)
+            }
+        }
+    }
+    println!(
+        "\nAnswer: {}   (raw: {})\n{:.1}s, {} model calls, {} tool calls, {} in / {} out tokens, est. ${:.4}",
+        result.answer.as_deref().unwrap_or("-"),
+        result.raw_answer.as_deref().unwrap_or("-"),
+        result.duration_ms as f64 / 1000.0,
+        result.model_calls,
+        result.tool_calls,
+        result.input_tokens,
+        result.output_tokens,
+        result.estimated_cost_usd.unwrap_or(0.0)
+    );
+    if let Some(error) = &result.error {
+        println!("Note: {error}");
+    }
+}
+
+async fn submit(app: &App, args: SubmitArgs) -> anyhow::Result<()> {
+    let manifest = app.store.load_manifest(&args.run_id)?;
+    let results = app.store.load_results(&args.run_id)?;
+    let username = args
+        .username
+        .or_else(|| app.config.gaia.username.clone())
+        .context("set --username or HF_USERNAME")?;
+    let agent_code = app
+        .config
+        .gaia
+        .agent_code_url
+        .clone()
+        .context("set AGENT_CODE_URL")?;
+    let payload = submission::build(&manifest.questions, &results, &username, &agent_code)?;
+    let path = app.store.save_preview(&args.run_id, &payload)?;
+    println!(
+        "Username:   {}\nAgent code: {}\nAnswers:    {} of {} questions",
+        payload.username,
+        payload.agent_code,
+        payload.answers.len(),
+        manifest.questions.len()
+    );
+    for answer in &payload.answers {
+        println!("  {}  {}", answer.task_id, answer.submitted_answer);
+    }
+    println!("Payload saved to {}", path.display());
+    if !args.confirm {
+        println!(
+            "\nDry run: nothing was sent. Re-run with --confirm to submit to {}/submit.",
+            app.gaia.base_url()
+        );
+        return Ok(());
+    }
+    print!(
+        "\nThis updates the public leaderboard for `{username}`. Type the username to confirm: "
+    );
+    std::io::stdout().flush()?;
+    let mut typed = String::new();
+    std::io::stdin().read_line(&mut typed)?;
+    if typed.trim() != username {
+        bail!("confirmation did not match; nothing was sent");
+    }
+    let operator = format!("cli:{username}");
+    let response = submission::submit(
+        &app.store,
+        &app.gaia,
+        &args.run_id,
+        payload,
+        &operator,
+        args.force_resubmit,
+    )
+    .await?;
+    println!(
+        "\nOfficial result for {}: {:.1}% ({} of {} correct)\n{}\n{}",
+        response.username,
+        response.score,
+        response.correct_count,
+        response.total_attempted,
+        response.message,
+        response.timestamp
+    );
+    Ok(())
+}
+
+fn one_line(text: &str, max: usize) -> String {
+    let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() > max {
+        format!("{}…", flat.chars().take(max).collect::<String>())
+    } else {
+        flat
+    }
+}

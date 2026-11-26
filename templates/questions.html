@@ -1,0 +1,22 @@
+{% extends "base.html" %}
+{% block title %}Questions{% endblock %}
+{% block content %}
+<h1>Questions</h1>
+<p class="muted">Served by the course scoring API. Running a question calls the configured model and tools and spends API budget.</p>
+<table>
+  <thead><tr><th>Task</th><th>Level</th><th>Question</th><th>Attachment</th>{% if layout.is_admin %}<th></th>{% endif %}</tr></thead>
+  <tbody>
+  {% for row in rows %}
+    <tr>
+      <td><code>{{ row.task_id }}</code></td>
+      <td>{{ row.level }}</td>
+      <td class="question">{{ row.text }}</td>
+      <td>{% if let Some(name) = row.file_name %}<a href="{{ row.file_url }}" rel="noopener noreferrer" download>{{ name }}</a>{% else %}<span class="muted">—</span>{% endif %}</td>
+      {% if layout.is_admin %}
+      <td><form method="post" action="/questions/{{ row.task_id }}/solve"><input type="hidden" name="csrf" value="{{ layout.csrf }}"><button>Run</button></form></td>
+      {% endif %}
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endblock %}

@@ -1,0 +1,42 @@
+{% extends "base.html" %}
+{% block title %}Dashboard{% endblock %}
+{% block content %}
+<h1>GAIA benchmark agent</h1>
+<p class="lead">A single Rig agent with typed Rust tools answers GAIA Level 1 questions. Deterministic Rust code enforces every budget, boundary and submission rule; the model only reasons and chooses tools.</p>
+
+<section class="grid">
+  <div class="card">
+    <h2>Runtime model</h2>
+    <p class="big">{{ model }}</p>
+    <p class="muted">{{ pricing }}</p>
+    <h3>Tools</h3>
+    <p>{% for tool in tools %}<code>{{ tool }}</code> {% endfor %}</p>
+  </div>
+  <div class="card">
+    <h2>Readiness</h2>
+    <table class="plain">
+    {% for check in checks %}
+      <tr><td>{% if check.ok %}<span class="ok">✓</span>{% else %}<span class="bad">✗</span>{% endif %}</td><td>{{ check.label }}</td><td class="muted">{{ check.detail }}</td></tr>
+    {% endfor %}
+    </table>
+  </div>
+  <div class="card">
+    <h2>Budgets</h2>
+    <table class="plain">
+    {% for (name, value) in limits %}<tr><td>{{ name }}</td><td>{{ value }}</td></tr>{% endfor %}
+    </table>
+  </div>
+  <div class="card">
+    <h2>Evaluation</h2>
+    {% if let Some((run_id, progress)) = active %}
+      <p>Running: {% if layout.is_admin %}<a href="/runs/{{ run_id }}">{{ run_id }}</a>{% else %}{{ run_id }}{% endif %} — {{ progress }}</p>
+    {% else %}<p class="muted">No evaluation in progress.</p>{% endif %}
+    {% if layout.is_admin %}
+      <p>{{ run_count }} saved run(s). <a href="/runs">Open the runner →</a></p>
+      {% if let Some(score) = latest_score %}<p><b>Latest official score:</b> {{ score }}</p>{% else %}<p class="muted">No official submission yet.</p>{% endif %}
+    {% else %}
+      <p class="muted">Results, traces and submissions are visible to the Space administrators only.</p>
+    {% endif %}
+  </div>
+</section>
+{% endblock %}

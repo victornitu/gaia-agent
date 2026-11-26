@@ -79,7 +79,7 @@ pub fn analyse(fen: &str) -> Result<ChessOutput, ToolError> {
         .into_position(CastlingMode::Standard)
         .map_err(|error| ToolError::InvalidArgs(format!("illegal position: {error}")))?;
     let san =
-        |position: &Chess, m: &Move| SanPlus::from_move(position.clone(), m.clone()).to_string();
+        |position: &Chess, m: &Move| SanPlus::from_move(position.clone(), *m).to_string();
     let moves = position.legal_moves();
     let mut output = ChessOutput {
         side_to_move: format!("{:?}", position.turn()).to_lowercase(),
@@ -94,7 +94,7 @@ pub fn analyse(fen: &str) -> Result<ChessOutput, ToolError> {
         let name = san(&position, m);
         let after = position
             .clone()
-            .play(m.clone())
+            .play(*m)
             .map_err(|error| ToolError::Failed(error.to_string()))?;
         if after.is_check() {
             output.checking_moves.push(name.clone());
@@ -119,13 +119,13 @@ fn forces_mate_next(position: &Chess) -> bool {
         return false; // stalemate (checkmate was handled by the caller)
     }
     replies.iter().all(|reply| {
-        let Ok(after_reply) = position.clone().play(reply.clone()) else {
+        let Ok(after_reply) = position.clone().play(*reply) else {
             return false;
         };
         after_reply.legal_moves().iter().any(|m| {
             after_reply
                 .clone()
-                .play(m.clone())
+                .play(*m)
                 .is_ok_and(|after| after.is_checkmate())
         })
     })

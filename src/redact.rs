@@ -46,6 +46,9 @@ impl Redactor {
     /// environment (which Rig reads directly).
     pub fn from_config(config: &Config) -> Self {
         let mut secrets = Vec::new();
+        if let Some(key) = &config.model.api_key {
+            secrets.push(key.expose().to_owned());
+        }
         if let Some(search) = &config.search {
             secrets.push(search.api_key.expose().to_owned());
         }

@@ -46,6 +46,9 @@ fn agent(model: &MockCompletionModel, limits: Limits, private_http: bool) -> Gai
         reference: "mock/model".to_owned(),
         max_output_tokens: 1_024,
         temperature: None,
+        reasoning_effort: None,
+        prompt_cache: true,
+        api_key: None,
     };
     GaiaAgent::new(
         ModelHandle::custom(model.clone(), "mock/model"),

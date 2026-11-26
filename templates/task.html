@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+{% block title %}Task {{ result.task_id }}{% endblock %}
+{% block content %}
+<p><a href="/runs/{{ run_id }}">← run {{ run_id }}</a></p>
+<h1>Task <code>{{ result.task_id }}</code> — {{ status }}</h1>
+<blockquote class="question">{{ result.question }}</blockquote>
+{% if let Some(attachment) = attachment %}<p>Attachment: {{ attachment }}</p>{% endif %}
+<section class="grid">
+  <div class="card">
+    <table class="plain">{% for (name, value) in stats %}<tr><td>{{ name }}</td><td>{{ value }}</td></tr>{% endfor %}</table>
+    {% if let Some(error) = result.error %}<p class="bad">{{ error }}</p>{% endif %}
+  </div>
+  <div class="card">
+    <h2>Final message</h2>
+    <pre>{% if let Some(message) = result.final_message %}{{ message }}{% endif %}</pre>
+  </div>
+</section>
+<h2>Execution timeline</h2>
+<p class="muted">Visible model output and every tool call, as recorded by the governor hook (outputs truncated and redacted).</p>
+<ol class="timeline">
+{% for row in trace %}
+  <li class="{{ row.css }}">
+    <div class="when">{{ row.at }} · {{ row.kind }}</div>
+    <div class="title">{{ row.title }}</div>
+    {% if !row.body.is_empty() %}<pre>{{ row.body }}</pre>{% endif %}
+  </li>
+{% endfor %}
+</ol>
+{% endblock %}

@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% block title %}Runs{% endblock %}
+{% block content %}
+<h1>Evaluation runs</h1>
+<div class="card">
+  <h2>Start a run</h2>
+  {% if let Some(active) = active %}
+    <p>Run <a href="/runs/{{ active }}">{{ active }}</a> is in progress. Only one run executes at a time.</p>
+  {% else %}
+  <form method="post" action="/runs" class="stack">
+    <input type="hidden" name="csrf" value="{{ layout.csrf }}">
+    <label><input type="radio" name="scope" value="limit" checked> First <input type="number" name="limit" value="3" min="1" max="20"> questions (smoke test)</label>
+    <label><input type="radio" name="scope" value="all"> All questions</label>
+    <label>Label <input type="text" name="label" maxlength="80" placeholder="optional"></label>
+    <button>Start evaluation</button>
+    <p class="muted">Results are saved per task; nothing is submitted automatically.</p>
+  </form>
+  {% endif %}
+</div>
+<table>
+  <thead><tr><th>Run</th><th>Status</th><th>Tasks</th><th>Model</th><th>Label</th><th>Submission</th></tr></thead>
+  <tbody>
+  {% for row in rows %}
+    <tr><td><a href="/runs/{{ row.id }}"><code>{{ row.id }}</code></a></td><td>{{ row.status }}</td><td>{{ row.progress }}</td><td>{{ row.model }}</td><td>{{ row.label }}</td><td>{{ row.submission }}</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endblock %}

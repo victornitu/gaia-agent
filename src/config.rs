@@ -96,6 +96,14 @@ pub struct ModelConfig {
     pub reference: String,
     pub max_output_tokens: u64,
     pub temperature: Option<f64>,
+    /// Reasoning effort (`low`, `medium`, `high`, ...); provider default if unset.
+    pub reasoning_effort: Option<rig::completion::Effort>,
+    /// Ask the provider to cache the repeated conversation prefix.
+    pub prompt_cache: bool,
+    /// The provider key, read from the vendor's variable (for example
+    /// `ANTHROPIC_API_KEY`). Passed to Rig explicitly, so the model only
+    /// ever uses a key that went through this configuration.
+    pub api_key: Option<Secret>,
 }
 
 impl ModelConfig {
@@ -323,6 +331,15 @@ impl Config {
                 .get("AGENT_TEMPERATURE")
                 .map(|value| parse_value::<f64>("AGENT_TEMPERATURE", &value))
                 .transpose()?,
+            reasoning_effort: env
+                .get("AGENT_REASONING_EFFORT")
+                .map(|value| parse_effort(&value))
+                .transpose()?,
+            api_key: None,
+            prompt_cache: !matches!(
+                env.get("AGENT_PROMPT_CACHE").as_deref(),
+                Some("off" | "false" | "0")
+            ),
         };
         if !model.reference.contains('/') {
             return Err(invalid(
@@ -420,27 +437,55 @@ impl Config {
                 .get("DATA_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("data")),
-            python_wasm: env
-                .get("PYTHON_WASM_PATH")
-                .map(PathBuf::from)
-                .or_else(|| Some(PathBuf::from("vendor/python-3.12.0.wasm")))
-                .filter(|path| path.exists()),
+            // PYTHON_SANDBOX=off disables run_python even when the runtime is present.
+            python_wasm: match env.get("PYTHON_SANDBOX").as_deref() {
+                Some("off" | "disabled" | "false") => None,
+                _ => env
+                    .get("PYTHON_WASM_PATH")
+                    .map(PathBuf::from)
+                    .or_else(|| Some(PathBuf::from("vendor/python-3.12.0.wasm")))
+                    .filter(|path| path.exists()),
+            },
             web,
         })
     }
 
-    /// The model's API key environment variable, as Rig's catalog reads it.
+    /// The model's API key environment variable.
     pub fn model_key_env(&self) -> Option<&'static str> {
-        match self.model.vendor() {
-            "anthropic" => Some("ANTHROPIC_API_KEY"),
-            "openai" => Some("OPENAI_API_KEY"),
-            "google" | "gemini" => Some("GEMINI_API_KEY"),
-            "openrouter" => Some("OPENROUTER_API_KEY"),
-            "groq" => Some("GROQ_API_KEY"),
-            "mistral" => Some("MISTRAL_API_KEY"),
-            _ => None,
-        }
+        model_key_env(self.model.vendor())
     }
+}
+
+/// The environment variable holding a vendor's API key, as Rig's catalog
+/// names it.
+pub fn model_key_env(vendor: &str) -> Option<&'static str> {
+    match vendor {
+        "anthropic" => Some("ANTHROPIC_API_KEY"),
+        "openai" => Some("OPENAI_API_KEY"),
+        "google" | "gemini" => Some("GEMINI_API_KEY"),
+        "openrouter" => Some("OPENROUTER_API_KEY"),
+        "groq" => Some("GROQ_API_KEY"),
+        "mistral" => Some("MISTRAL_API_KEY"),
+        _ => None,
+    }
+}
+
+fn parse_effort(value: &str) -> Result<rig::completion::Effort, ConfigError> {
+    use rig::completion::Effort;
+    Ok(match value.to_ascii_lowercase().as_str() {
+        "minimal" => Effort::Minimal,
+        "low" => Effort::Low,
+        "medium" => Effort::Medium,
+        "high" => Effort::High,
+        "xhigh" => Effort::XHigh,
+        "max" => Effort::Max,
+        other => {
+            return Err(invalid_owned(
+                "AGENT_REASONING_EFFORT",
+                format!("unknown effort `{other}` (minimal, low, medium, high, xhigh, max)"),
+            ));
+        }
+    })
 }
 
 fn transcription(

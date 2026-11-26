@@ -33,8 +33,9 @@ pub struct ModelHandle {
 }
 
 impl ModelHandle {
-    /// Connect using the API key from the environment variable the catalog
-    /// associates with the vendor (for example `ANTHROPIC_API_KEY`).
+    /// Connect with the key from the configuration. Rig would otherwise read
+    /// the process environment itself; passing the key explicitly keeps one
+    /// source of truth (and lets tests guarantee that no real key is used).
     pub fn connect(config: &ModelConfig) -> Result<Self, ModelError> {
         let catalog = Catalog::builtin();
         let spec = catalog
@@ -48,8 +49,19 @@ impl ModelHandle {
                 reference: config.reference.clone(),
             });
         }
+        let api_key = config.api_key.as_ref().ok_or_else(|| ModelError::Connect {
+            reference: config.reference.clone(),
+            reason: format!(
+                "no API key: set {}",
+                crate::config::model_key_env(config.vendor())
+                    .unwrap_or("the vendor's API key variable")
+            ),
+        })?;
         let model = catalog
-            .connect_with(config.reference.as_str(), ConnectOptions::new())
+            .connect_with(
+                config.reference.as_str(),
+                ConnectOptions::new().api_key(api_key.expose().to_owned()),
+            )
             .map_err(|error| ModelError::Connect {
                 reference: config.reference.clone(),
                 reason: error.to_string(),

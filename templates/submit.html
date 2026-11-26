@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% block title %}Submit {{ run_id }}{% endblock %}
+{% block content %}
+<p><a href="/runs/{{ run_id }}">← run {{ run_id }}</a></p>
+<h1>Review submission</h1>
+{% if let Some(result) = result %}<div class="card notice"><p><b>{{ result }}</b></p></div>{% endif %}
+<div class="card">
+  <table class="plain">
+    <tr><td>Username</td><td><b>{{ username }}</b> (your verified Hugging Face identity)</td></tr>
+    <tr><td>Agent code</td><td><a href="{{ agent_code }}" rel="noopener noreferrer">{{ agent_code }}</a></td></tr>
+    <tr><td>Answers</td><td>{{ answers.len() }} answered, {{ unanswered }} without an answer (omitted)</td></tr>
+    {% if let Some(existing) = existing %}<tr><td>Previous attempt</td><td class="warn">{{ existing }}</td></tr>{% endif %}
+  </table>
+</div>
+{% if let Some(problem) = problem %}
+  <p class="bad">Cannot submit: {{ problem }}</p>
+{% else %}
+<table>
+  <thead><tr><th>Task</th><th>Question</th><th>Submitted answer</th></tr></thead>
+  <tbody>{% for (task_id, question, answer) in answers %}<tr><td><code>{{ task_id }}</code></td><td class="question">{{ question }}</td><td><b>{{ answer }}</b></td></tr>{% endfor %}</tbody>
+</table>
+<form method="post" action="/runs/{{ run_id }}/submit" class="card stack">
+  <input type="hidden" name="csrf" value="{{ layout.csrf }}">
+  <label><input type="checkbox" name="acknowledge" value="yes"> I understand this sends these answers to the course scoring API and updates the public leaderboard.</label>
+  <label>Type the username to confirm <input type="text" name="confirm_username" autocomplete="off" required></label>
+  {% if existing.is_some() %}<label><input type="checkbox" name="force_resubmit" value="yes"> Submit again despite the previous attempt</label>{% endif %}
+  <button class="primary">Submit to the scoring API</button>
+</form>
+{% endif %}
+{% endblock %}

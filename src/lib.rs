@@ -1,11 +1,15 @@
 //! A GAIA benchmark agent built with Rust and Rig.
 
 pub mod agent;
+pub mod app;
 pub mod attachments;
+pub mod cli;
 pub mod config;
+pub mod eval;
 pub mod gaia;
 pub mod net;
 pub mod redact;
 pub mod sandbox;
 pub mod services;
 pub mod tools;
+pub mod web;

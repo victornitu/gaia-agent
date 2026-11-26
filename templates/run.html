@@ -1,0 +1,39 @@
+{% extends "base.html" %}
+{% block title %}Run {{ manifest.id }}{% endblock %}
+{% block head %}{% if running %}<meta http-equiv="refresh" content="5">{% endif %}{% endblock %}
+{% block content %}
+<h1>Run <code>{{ manifest.id }}</code></h1>
+<p><b>{{ status }}</b>{% if running %} — refreshing every 5 s{% endif %} · model {{ manifest.model }}{% if let Some(label) = manifest.label %} · {{ label }}{% endif %} · created {{ manifest.created_at }}</p>
+<div class="actions">
+  {% if running %}
+  <form method="post" action="/runs/{{ manifest.id }}/cancel"><input type="hidden" name="csrf" value="{{ layout.csrf }}"><button class="danger">Cancel (running tasks finish)</button></form>
+  {% endif %}
+  {% if resumable %}
+  <form method="post" action="/runs/{{ manifest.id }}/resume"><input type="hidden" name="csrf" value="{{ layout.csrf }}"><button>Resume unfinished and failed tasks</button></form>
+  {% endif %}
+  <a class="button" href="/runs/{{ manifest.id }}/export">Export JSON</a>
+  {% if !running %}<a class="button primary" href="/runs/{{ manifest.id }}/submit">Review submission →</a>{% endif %}
+</div>
+<div class="card">
+  {% for line in summary_lines %}<p>{{ line }}</p>{% endfor %}
+  {% if !tool_lines.is_empty() %}<p class="muted">{% for line in tool_lines %}{{ line }}; {% endfor %}</p>{% endif %}
+  {% if let Some(submission) = submission %}<p><b>Submission:</b> {{ submission }}</p>{% endif %}
+</div>
+<table>
+  <thead><tr><th>Task</th><th>Question</th><th>Status</th><th>Answer</th><th>Time</th><th>Tools</th><th>Tokens in/out</th><th>Cost</th></tr></thead>
+  <tbody>
+  {% for row in rows %}
+    <tr>
+      <td><a href="/runs/{{ manifest.id }}/tasks/{{ row.task_id }}"><code>{{ row.task_id }}</code></a></td>
+      <td class="question">{{ row.question }}</td>
+      <td><span class="{{ row.status_class }}">{{ row.status }}</span></td>
+      <td><b>{{ row.answer }}</b></td>
+      <td>{{ row.duration }}</td><td>{{ row.tools }}</td><td>{{ row.tokens }}</td><td>{{ row.cost }}</td>
+    </tr>
+  {% endfor %}
+  {% for (task_id, question) in pending %}
+    <tr class="pending"><td><code>{{ task_id }}</code></td><td class="question">{{ question }}</td><td colspan="6" class="muted">pending</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endblock %}

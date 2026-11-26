@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
-use rig::completion::{PromptError, Usage};
+use rig::completion::{CacheRetention, GenerationOptions, PromptError, Usage};
 use rig::message::ToolChoice;
 use rig::message::{DocumentSourceKind, Image, ImageMediaType, Message, UserContent};
 use serde::{Deserialize, Serialize};
@@ -110,7 +110,7 @@ enum RunOutcome {
         history: Vec<Message>,
         reason: String,
     },
-    Failed(PromptError),
+    Failed(Box<PromptError>),
     TimedOut,
 }
 
@@ -294,6 +294,19 @@ impl GaiaAgent {
         Message::User { content }
     }
 
+    /// Provider options: prompt caching (the conversation prefix is re-sent
+    /// every turn, so caching cuts input cost) and optional reasoning effort.
+    fn generation_options(&self) -> GenerationOptions {
+        let mut options = GenerationOptions::default();
+        if self.model_config.prompt_cache {
+            options = options.cache(CacheRetention::Short);
+        }
+        if let Some(effort) = self.model_config.reasoning_effort {
+            options = options.reasoning(effort);
+        }
+        options
+    }
+
     async fn run_once(
         &self,
         question: &Question,
@@ -304,7 +317,8 @@ impl GaiaAgent {
         let prompt = self.prompt_message(question, &task);
         let run = agent
             .prompt(prompt)
-            .max_turns(self.services.limits.max_turns);
+            .max_turns(self.services.limits.max_turns)
+            .options(self.generation_options());
         match tokio::time::timeout(self.services.limits.task_timeout, run).await {
             Err(_) => RunOutcome::TimedOut,
             Ok(Ok(response)) => RunOutcome::Finished(response.output()),
@@ -323,7 +337,7 @@ impl GaiaAgent {
                 history: chat_history,
                 reason,
             },
-            Ok(Err(error)) => RunOutcome::Failed(error),
+            Ok(Err(error)) => RunOutcome::Failed(Box::new(error)),
         }
     }
 

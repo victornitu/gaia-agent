@@ -111,6 +111,7 @@ pub struct GaiaClient {
     base_url: String,
     client: reqwest::Client,
     max_download_bytes: u64,
+    submit_timeout: Duration,
 }
 
 impl GaiaClient {
@@ -130,7 +131,14 @@ impl GaiaClient {
             base_url: base_url.into().trim_end_matches('/').to_owned(),
             client,
             max_download_bytes,
+            submit_timeout: Duration::from_secs(120),
         })
+    }
+
+    /// How long to wait for `POST /submit` before declaring the outcome unknown.
+    pub fn with_submit_timeout(mut self, timeout: Duration) -> Self {
+        self.submit_timeout = timeout;
+        self
     }
 
     pub fn base_url(&self) -> &str {
@@ -195,7 +203,7 @@ impl GaiaClient {
         let response = self
             .client
             .post(format!("{}/submit", self.base_url))
-            .timeout(Duration::from_secs(120))
+            .timeout(self.submit_timeout)
             .json(submission)
             .send()
             .await
