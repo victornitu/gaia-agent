@@ -1,0 +1,18 @@
+# Build output
+/target
+
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+
+# Evaluation artifacts (runs, traces, answers) and downloaded attachments
+/data/
+
+# Third-party binaries fetched by scripts/fetch-python-wasm.sh
+/vendor/*.wasm
+
+# Editors / OS
+.DS_Store
+.idea/
+.vscode/
