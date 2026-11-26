@@ -1,0 +1,11 @@
+# Accepted advisories. Each entry needs a written justification and is
+# reviewed in docs/10-security-and-threat-model.md.
+[advisories]
+ignore = [
+    # rsa 0.9 (Marvin attack, timing side channel on private-key operations).
+    # Reached only through openidconnect, which uses rsa to *verify* RS256
+    # ID-token signatures with the provider's public keys. This application
+    # holds no RSA private key, so the attack does not apply. Revisit when
+    # openidconnect moves to rsa >= 0.10.
+    "RUSTSEC-2023-0071",
+]
