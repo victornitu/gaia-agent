@@ -13,5 +13,6 @@ pub mod provenance;
 pub mod redact;
 pub mod sandbox;
 pub mod services;
+pub mod smoke;
 pub mod tools;
 pub mod web;

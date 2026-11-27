@@ -75,6 +75,23 @@ pub enum Command {
     },
     /// Submit a run's answers to the scoring API (dry run by default).
     Submit(SubmitArgs),
+    /// Check live capabilities one by one with synthetic inputs (no GAIA
+    /// questions). Offline checks are free; paid ones run only within
+    /// --max-cost-usd.
+    Smoke {
+        /// calculator, chess, document, python, web-fetch, wikipedia,
+        /// completion, tool-calling, vision, search, transcription, video,
+        /// or all (every one except video). Repeatable.
+        #[arg(long = "capability", required = true, value_name = "NAME")]
+        capabilities: Vec<String>,
+        /// Spending envelope in USD (estimated) for the paid checks. Without
+        /// it, paid checks are skipped.
+        #[arg(long, value_name = "USD")]
+        max_cost_usd: Option<f64>,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Start the web application.
     Serve,
 }
@@ -138,6 +155,23 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             json,
         } => results(&app, &run_id, task_id.as_deref(), json),
         Command::Submit(args) => submit(&app, args).await,
+        Command::Smoke {
+            capabilities,
+            max_cost_usd,
+            json,
+        } => {
+            if max_cost_usd.is_some_and(|usd| !usd.is_finite() || usd <= 0.0) {
+                bail!("--max-cost-usd must be a positive number");
+            }
+            let reports = crate::smoke::run(&app, &capabilities, max_cost_usd, json).await?;
+            if reports
+                .iter()
+                .any(|report| report.outcome == crate::smoke::Outcome::Failed)
+            {
+                bail!("at least one smoke check failed");
+            }
+            Ok(())
+        }
         Command::Serve => crate::web::serve(app).await,
     }
 }
@@ -776,6 +810,18 @@ async fn submit(app: &App, args: SubmitArgs) -> anyhow::Result<()> {
     );
     for answer in &candidate.payload.answers {
         println!("  {}  {}", answer.task_id, answer.submitted_answer);
+    }
+    let commit = candidate.source_commit.as_deref().unwrap_or("unknown");
+    println!(
+        "Evaluated:  commit {commit}; build contents {}",
+        candidate.source_sha256s.join(", ")
+    );
+    if !candidate.agent_code_pins_source {
+        println!(
+            "! The agent code URL does not name the evaluated commit. Push the evaluated code to the \
+             Space and set AGENT_CODE_URL=https://huggingface.co/spaces/<user>/<space>/tree/{commit}, \
+             so the link shows exactly what produced these answers."
+        );
     }
     let history = app.store.load_submissions(&args.run_id)?;
     for record in &history {
