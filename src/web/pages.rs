@@ -985,8 +985,11 @@ struct SubmitPage {
     candidate: String,
     candidate_short: String,
     experiment: String,
-    /// The latest previous attempt, when it may have been recorded.
+    /// The attempt blocking an ordinary submission (the whole history
+    /// decides), when there is one.
     previous: Option<(u32, String)>,
+    /// The attempt number an approval on this page authorises.
+    next_attempt: u32,
     history: Vec<String>,
     result: Option<String>,
 }
@@ -1075,27 +1078,25 @@ fn review_page(
             )
         })
         .collect();
-    let previous = records
-        .last()
-        .filter(|record| !record.state.is_definitely_unrecorded())
-        .map(|record| {
-            let risk = match record.state {
-                SubmissionState::Succeeded => {
-                    "it succeeded; the API does not document how a repeat affects the leaderboard"
-                }
-                SubmissionState::Pending => {
-                    "the process stopped while it was being sent; it may have been recorded"
-                }
-                _ => "its outcome is unknown; it may have been recorded",
-            };
-            (
-                record.sequence,
-                format!(
-                    "Attempt {} is {:?}: {risk}. Check the leaderboard first.",
-                    record.sequence, record.state
-                ),
-            )
-        });
+    let next_attempt = submission::next_attempt(&records);
+    let previous = submission::blocking_attempt(&records).map(|record| {
+        let risk = match record.state {
+            SubmissionState::Succeeded => {
+                "it succeeded; the API does not document how a repeat affects the leaderboard"
+            }
+            SubmissionState::Pending => {
+                "the process stopped while it was being sent; it may have been recorded"
+            }
+            _ => "its outcome is unknown; it may have been recorded",
+        };
+        (
+            record.sequence,
+            format!(
+                "Attempt {} is {:?}: {risk}. Check the leaderboard first.",
+                record.sequence, record.state
+            ),
+        )
+    });
     render(SubmitPage {
         layout,
         run_id: run_id.to_owned(),
@@ -1125,6 +1126,7 @@ fn review_page(
             })
             .unwrap_or_else(|| "not recorded".to_owned()),
         previous,
+        next_attempt,
         history,
         result,
     })
@@ -1143,6 +1145,9 @@ pub struct SubmitForm {
     /// The previous attempt the operator explicitly acknowledges.
     #[serde(default)]
     override_of: Option<u32>,
+    /// The attempt number the reviewed page offered.
+    #[serde(default)]
+    attempt: Option<u32>,
 }
 
 pub async fn submit(
@@ -1170,6 +1175,7 @@ pub async fn submit(
         candidate_sha256: form.candidate.clone(),
         typed_username: form.confirm_username.clone(),
         override_of: form.override_of,
+        attempt: form.attempt,
     };
     tracing::info!(%run_id, operator = %user.username, "submitting to the scoring API");
     let manifest = state.app.store.load_manifest(&run_id)?;

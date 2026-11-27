@@ -135,9 +135,13 @@ pub struct SubmitArgs {
     #[arg(long)]
     pub username: Option<String>,
     /// Submit again despite previous attempt N, which is pending, uncertain
-    /// or successful. Check the leaderboard first.
-    #[arg(long, value_name = "N")]
+    /// or successful. Check the leaderboard first. Requires --attempt.
+    #[arg(long, value_name = "N", requires = "attempt")]
     pub override_previous: Option<u32>,
+    /// The attempt number this approval authorises, as the dry run shows
+    /// it. Refused if the submission history has changed since.
+    #[arg(long, value_name = "M")]
+    pub attempt: Option<u32>,
 }
 
 pub async fn run(cli: Cli) -> anyhow::Result<()> {
@@ -925,17 +929,28 @@ async fn submit(app: &App, args: SubmitArgs) -> anyhow::Result<()> {
                 .unwrap_or_default()
         );
     }
+    let next = submission::next_attempt(&history);
+    let blocking = submission::blocking_attempt(&history).map(|record| record.sequence);
     println!(
-        "Candidate:  {}\nCandidate saved to {}",
+        "Candidate:  {}\nCandidate saved to {}\nNext attempt: {next}",
         candidate.sha256,
         path.display()
     );
     if !args.confirm {
-        println!(
-            "\nDry run: nothing was sent. To send exactly this candidate once:\n  gaia-agent submit --run-id {} --confirm --candidate {}",
-            args.run_id,
-            candidate.short_digest()
-        );
+        match blocking {
+            None => println!(
+                "\nDry run: nothing was sent. To send exactly this candidate once, as attempt {next}:\n  gaia-agent submit --run-id {} --confirm --candidate {} --attempt {next}",
+                args.run_id,
+                candidate.short_digest()
+            ),
+            Some(blocking) => println!(
+                "\nDry run: nothing was sent. Attempt {blocking} may already be on the leaderboard: check it first. \
+                 Only if you decide to submit again anyway, this approves exactly one attempt ({next}):\n  \
+                 gaia-agent submit --run-id {} --confirm --candidate {} --override-previous {blocking} --attempt {next}",
+                args.run_id,
+                candidate.short_digest()
+            ),
+        }
         return Ok(());
     }
     print!(
@@ -950,6 +965,7 @@ async fn submit(app: &App, args: SubmitArgs) -> anyhow::Result<()> {
         candidate_sha256: args.candidate.unwrap_or_default(),
         typed_username: typed.trim().to_owned(),
         override_of: args.override_previous,
+        attempt: args.attempt,
     };
     let operator = format!("cli:{username}");
     let response = submission::submit(

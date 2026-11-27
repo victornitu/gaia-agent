@@ -807,12 +807,16 @@ async fn submittable(response: ResponseTemplate) -> (MockServer, Fixture, String
     (server, f, run_id)
 }
 
+/// A fresh approval of the run as it is now: an acknowledgement is scoped
+/// to the next attempt of the current history, as a review would show it.
 fn approve(f: &Fixture, run_id: &str, override_of: Option<u32>) -> Approval {
     let candidate = submission::prepare(&f.store, run_id, USER, CODE_URL).expect("candidate");
+    let history = f.store.load_submissions(run_id).expect("history");
     Approval {
         candidate_sha256: candidate.short_digest().to_owned(),
         typed_username: USER.to_owned(),
         override_of,
+        attempt: override_of.map(|_| submission::next_attempt(&history)),
     }
 }
 
@@ -1465,5 +1469,133 @@ async fn attempts_and_candidates_carry_build_provenance() {
     assert_eq!(
         start.source_sha256.as_deref(),
         Some(provenance.source_sha256.as_str())
+    );
+}
+
+// ------------------------------------------------- SUB-P2-01: replay
+
+fn submission_record(sequence: u32, state: SubmissionState) -> SubmissionRecord {
+    SubmissionRecord {
+        sequence,
+        state,
+        submitted_by: "test".into(),
+        attempted_at: chrono::Utc::now(),
+        completed_at: None,
+        candidate_sha256: String::new(),
+        payload: gaia_agent::gaia::Submission {
+            username: USER.into(),
+            agent_code: CODE_URL.into(),
+            answers: vec![],
+        },
+        response: None,
+        error: None,
+        override_of: None,
+    }
+}
+
+/// Review finding SUB-P2-01, reproduced on the previous commit: after
+/// attempt 1 became uncertain, one acknowledgement of attempt 1 authorised
+/// attempt 2; when attempt 2 was rejected, attempt 1 still blocked, and the
+/// very same approval authorised attempt 3, then 4, ... Now the
+/// acknowledgement names the attempt it authorises.
+#[tokio::test]
+async fn an_exceptional_approval_authorises_one_attempt_only() {
+    let (server, f, run_id) =
+        submittable(ResponseTemplate::new(422).set_body_string("{\"detail\":\"invalid\"}")).await;
+    f.store
+        .create_submission(&run_id, &submission_record(1, SubmissionState::Uncertain))
+        .expect("1");
+    // Ordinary submission is blocked by the uncertain attempt.
+    let blocked = send(&f, &run_id, &approve(&f, &run_id, None)).await;
+    assert!(matches!(
+        blocked,
+        Err(SubmissionError::AlreadySubmitted { sequence: 1, .. })
+    ));
+    // An acknowledgement without the attempt it authorises is refused.
+    let mut unscoped = approve(&f, &run_id, Some(1));
+    unscoped.attempt = None;
+    assert!(matches!(
+        send(&f, &run_id, &unscoped).await,
+        Err(SubmissionError::UnscopedAcknowledgement { of: 1, next: 2 })
+    ));
+    assert_eq!(posts(&server).await, 0);
+    // A fresh approval for attempt 2 sends once; the server rejects it.
+    let approval = approve(&f, &run_id, Some(1));
+    assert_eq!(approval.attempt, Some(2));
+    assert!(matches!(
+        send(&f, &run_id, &approval).await,
+        Err(SubmissionError::Rejected(_))
+    ));
+    assert_eq!(posts(&server).await, 1);
+    // Replaying that approval does not send again.
+    assert!(matches!(
+        send(&f, &run_id, &approval).await,
+        Err(SubmissionError::StaleAcknowledgement {
+            granted: 2,
+            next: 3
+        })
+    ));
+    assert_eq!(posts(&server).await, 1);
+    // A new approval against the updated history may authorise attempt 3.
+    let fresh = approve(&f, &run_id, Some(1));
+    assert_eq!(fresh.attempt, Some(3));
+    assert!(matches!(
+        send(&f, &run_id, &fresh).await,
+        Err(SubmissionError::Rejected(_))
+    ));
+    assert_eq!(posts(&server).await, 2);
+    let history = f.store.load_submissions(&run_id).expect("history");
+    assert_eq!(history.len(), 3, "every attempt stays visible");
+    assert_eq!(history[0].state, SubmissionState::Uncertain);
+    assert_eq!(history[1].override_of, Some(1));
+    assert_eq!(history[2].override_of, Some(1));
+}
+
+/// Concurrent submitters holding the same exceptional approval: at most one
+/// acquires the attempt it names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn one_exceptional_approval_cannot_be_used_twice_concurrently() {
+    let (server, f, run_id) = submittable(
+        ResponseTemplate::new(200)
+            .set_body_raw(SCORE, "application/json")
+            .set_delay(Duration::from_millis(200)),
+    )
+    .await;
+    f.store
+        .create_submission(&run_id, &submission_record(1, SubmissionState::Uncertain))
+        .expect("1");
+    let approval = approve(&f, &run_id, Some(1));
+    let f = std::sync::Arc::new(f);
+    let mut handles = Vec::new();
+    for _ in 0..6 {
+        let (f, run_id, approval) = (f.clone(), run_id.clone(), approval.clone());
+        handles.push(tokio::spawn(async move {
+            send(&f, &run_id, &approval).await.is_ok()
+        }));
+    }
+    let mut sent = 0;
+    for handle in handles {
+        sent += usize::from(handle.await.expect("joins"));
+    }
+    assert_eq!(sent, 1);
+    assert_eq!(posts(&server).await, 1);
+}
+
+#[test]
+fn the_blocking_attempt_is_read_from_the_whole_history() {
+    let history = vec![
+        submission_record(1, SubmissionState::Uncertain),
+        submission_record(2, SubmissionState::Rejected),
+    ];
+    // The web page used to read only the latest record and offered no
+    // acknowledgement here, while the submission itself was blocked.
+    assert_eq!(
+        submission::blocking_attempt(&history).map(|r| r.sequence),
+        Some(1)
+    );
+    assert_eq!(submission::next_attempt(&history), 3);
+    assert_eq!(
+        submission::blocking_attempt(&history[1..]).map(|r| r.sequence),
+        None
     );
 }

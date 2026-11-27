@@ -15,6 +15,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 struct Site {
     app: axum::Router,
+    store: gaia_agent::eval::store::RunStore,
     _dir: tempfile::TempDir,
     _api: MockServer,
     run_id: String,
@@ -55,9 +56,11 @@ async fn site(extra: &[(&str, &str)]) -> Site {
         .store
         .create("mock", serde_json::json!({}), vec![question], None)
         .expect("run");
+    let store = app.store.clone();
     let state = Arc::new(WebState::new(app).expect("state"));
     Site {
         app: router(state),
+        store,
         _dir: dir,
         _api: api,
         run_id: manifest.id,
@@ -271,4 +274,112 @@ async fn invalid_run_ids_are_not_found() {
         let (status, _, _) = get(&site, uri, cookie.as_deref()).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
     }
+}
+
+/// SUB-P2-01 through the web form: the page computes the blocking attempt
+/// from the whole history (the latest record alone used to hide it), scopes
+/// the acknowledgement to the next attempt, and a form reviewed against an
+/// older history sends nothing.
+#[tokio::test]
+async fn the_web_form_scopes_an_acknowledgement_to_one_attempt() {
+    use gaia_agent::eval::store::{RunStatus, SubmissionRecord, SubmissionState};
+    let site = site(&[
+        ("AUTH_MODE", "local-dev"),
+        (
+            "AGENT_CODE_URL",
+            "https://huggingface.co/spaces/someone/space/tree/main",
+        ),
+    ])
+    .await;
+    let result: gaia_agent::agent::TaskResult = serde_json::from_value(serde_json::json!({
+        "task_id": "t1", "question": "q", "attachment": null, "model": "mock",
+        "status": "answered", "answer": "4", "raw_answer": "4", "final_message": null,
+        "error": null, "started_at": "2026-11-27T00:00:00Z", "finished_at": "2026-11-27T00:00:01Z",
+        "duration_ms": 1000, "input_tokens": 1, "output_tokens": 1, "estimated_cost_usd": null,
+        "model_calls": 1, "tool_calls": 0, "skipped_tool_calls": 0, "attempts": 1, "trace": []
+    }))
+    .expect("result");
+    site.store
+        .save_attempt(&site.run_id, &result)
+        .expect("saved");
+    site.store
+        .set_status(&site.run_id, RunStatus::Completed)
+        .expect("status");
+    for (sequence, state) in [
+        (1, SubmissionState::Uncertain),
+        (2, SubmissionState::Rejected),
+    ] {
+        site.store
+            .create_submission(
+                &site.run_id,
+                &SubmissionRecord {
+                    sequence,
+                    state,
+                    submitted_by: "test".into(),
+                    attempted_at: chrono::Utc::now(),
+                    completed_at: None,
+                    candidate_sha256: String::new(),
+                    payload: gaia_agent::gaia::Submission {
+                        username: "local-dev".into(),
+                        agent_code: String::new(),
+                        answers: vec![],
+                    },
+                    response: None,
+                    error: None,
+                    override_of: None,
+                },
+            )
+            .expect("record");
+    }
+    let (_, home, cookie) = get(&site, "/runs", None).await;
+    let cookie = cookie.expect("session");
+    let token = home
+        .split("name=\"csrf\" value=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("token")
+        .to_owned();
+    let (status, page, _) = get(
+        &site,
+        &format!("/runs/{}/submit", site.run_id),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("name=\"override_of\" value=\"1\""), "{page}");
+    assert!(page.contains("name=\"attempt\" value=\"3\""));
+    assert!(page.contains("approves attempt 3 only"));
+    let candidate = page
+        .split("name=\"candidate\" value=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("candidate")
+        .to_owned();
+    // A form reviewed when attempt 2 was next: refused, nothing sent.
+    let (_, body, _) = post(
+        &site,
+        &format!("/runs/{}/submit", site.run_id),
+        &format!(
+            "csrf={token}&candidate={candidate}&confirm_username=local-dev&acknowledge=yes&override_of=1&attempt=2"
+        ),
+        Some(&cookie),
+    )
+    .await;
+    assert!(body.contains("history has changed"), "{body}");
+    let posts = site
+        ._api
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|request| request.method.as_str() == "POST")
+        .count();
+    assert_eq!(posts, 0);
+    assert_eq!(
+        site.store
+            .load_submissions(&site.run_id)
+            .expect("history")
+            .len(),
+        2
+    );
 }

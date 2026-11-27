@@ -24,11 +24,12 @@
 <form method="post" action="/runs/{{ run_id }}/submit" class="card stack">
   <input type="hidden" name="csrf" value="{{ layout.csrf }}">
   <input type="hidden" name="candidate" value="{{ candidate }}">
+  <input type="hidden" name="attempt" value="{{ next_attempt }}">
   <label><input type="checkbox" name="acknowledge" value="yes"> I understand this sends exactly these answers (candidate <code>{{ candidate_short }}</code>) to the course scoring API once, and updates the public leaderboard.</label>
   <label>Type the username to confirm <input type="text" name="confirm_username" autocomplete="off" required></label>
   {% if let Some((sequence, warning)) = previous %}
   <p class="bad">{{ warning }}</p>
-  <label><input type="checkbox" name="override_of" value="{{ sequence }}"> I have checked the leaderboard and want to submit again despite attempt {{ sequence }}</label>
+  <label><input type="checkbox" name="override_of" value="{{ sequence }}"> I have checked the leaderboard and want to submit again despite attempt {{ sequence }}: this approves attempt {{ next_attempt }} only</label>
   {% endif %}
   <button class="primary">Submit to the scoring API</button>
 </form>

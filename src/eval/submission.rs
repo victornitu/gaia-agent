@@ -25,7 +25,13 @@
 //! attempt is the latest one that may have been recorded, even when later,
 //! rejected attempts followed it. An acknowledgement is part of one approval
 //! for one request; it is recorded on the attempt it authorised and never
-//! stored as standing permission.
+//! stored as standing permission. It names the attempt number it was
+//! granted for (the next one in the history the operator reviewed), so it
+//! cannot be replayed: once that attempt exists, even if it was rejected,
+//! the same approval no longer matches, and another exceptional attempt
+//! needs a fresh approval against the updated history (review finding
+//! SUB-P2-01). Two submitters holding the same approval race for the same
+//! create-exclusive record, so at most one of them sends.
 //!
 //! Every prerequisite is read fail-closed: if the submission history cannot
 //! be read, or the `Pending` record cannot be made durable, nothing is sent.
@@ -67,6 +73,14 @@ pub enum SubmissionError {
         sequence: u32,
         state: SubmissionState,
     },
+    #[error(
+        "this acknowledgement was granted for attempt {granted}, but the next attempt is {next}: the submission history has changed since it was reviewed; review it again and approve attempt {next} explicitly"
+    )]
+    StaleAcknowledgement { granted: u32, next: u32 },
+    #[error(
+        "acknowledging attempt {of} needs the number of the attempt it authorises (the next one, {next}); review the history and approve again"
+    )]
+    UnscopedAcknowledgement { of: u32, next: u32 },
     #[error(transparent)]
     Store(#[from] StoreError),
     #[error("the scoring API did not record the submission: {0}")]
@@ -209,6 +223,26 @@ pub struct Approval {
     /// Acknowledges previous attempt *n* (pending, uncertain or successful)
     /// and asks to submit again anyway.
     pub override_of: Option<u32>,
+    /// The attempt number this approval authorises: the next one in the
+    /// history the operator reviewed. Required with `override_of`; when
+    /// given, the history must still be at that point.
+    pub attempt: Option<u32>,
+}
+
+/// The attempt that blocks an ordinary submission: the latest one that may
+/// have been recorded (pending, uncertain or successful), even when later
+/// attempts were definitely rejected. Shared by `submit`, the CLI and the
+/// web page, so they agree.
+pub fn blocking_attempt(history: &[SubmissionRecord]) -> Option<&SubmissionRecord> {
+    history
+        .iter()
+        .rev()
+        .find(|record| !record.state.is_definitely_unrecorded())
+}
+
+/// The number the next attempt will have.
+pub fn next_attempt(history: &[SubmissionRecord]) -> u32 {
+    history.last().map_or(1, |last| last.sequence + 1)
 }
 
 fn matches_digest(approved: &str, current: &str) -> bool {
@@ -316,14 +350,25 @@ pub async fn submit(
     }
     // Fail closed: an unreadable history is an error, never "no attempts".
     let history = store.load_submissions(run_id)?;
-    let sequence = history.last().map_or(1, |last| last.sequence + 1);
-    let blocking = history
-        .iter()
-        .rev()
-        .find(|record| !record.state.is_definitely_unrecorded());
-    let override_of = match blocking {
+    let sequence = next_attempt(&history);
+    // The approval is scoped to the history it was granted against.
+    if let Some(granted) = approval.attempt
+        && granted != sequence
+    {
+        return Err(SubmissionError::StaleAcknowledgement {
+            granted,
+            next: sequence,
+        });
+    }
+    let override_of = match blocking_attempt(&history) {
         None => None,
         Some(blocking) if approval.override_of == Some(blocking.sequence) => {
+            if approval.attempt.is_none() {
+                return Err(SubmissionError::UnscopedAcknowledgement {
+                    of: blocking.sequence,
+                    next: sequence,
+                });
+            }
             Some(blocking.sequence)
         }
         Some(blocking) => {
