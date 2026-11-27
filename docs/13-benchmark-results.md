@@ -1,8 +1,33 @@
 # 13 — Benchmark results
 
-## Status: first live baseline (v0.1.0), official score pending
+## Status: officially scored, 75% (v0.1.0)
 
-> **Answer coverage is not accuracy.** Everything below measures what the agent *did*: which questions it answered, how many requests and tool calls it made, what it spent. None of it says whether an answer is correct. **No official score has been obtained.** The certificate page asks for a score "above 30%".
+### Official result
+
+The first and only submission of baseline run `20261127T162418Z-b606bf` succeeded:
+
+> Score calculated successfully: 15/20 total questions answered correctly (15 valid tasks attempted). High score updated on leaderboard.
+
+| Item | Value |
+| --- | --- |
+| **Official score** | **75%** (`score: 75.0`, 15 correct of 20 benchmark questions) |
+| Correct / submitted | 15 / 15: **100% accuracy among submitted answers**, 0 incorrect |
+| Unanswered | 5, all blocked by the official attachment endpoint (HTTP 404) |
+| Submission | attempt 1, state `succeeded`, candidate `8190882cec4933c91570076b829086699ad11a3abdbc24a7b9f33520ed57bf11` |
+| `agent_code` | <https://huggingface.co/spaces/victornitu/gaia-agent/tree/4b7651b46e776668d3d53dbb76150e14edaf7b69> (tag `v0.1.0`) |
+| Server timestamp | `2026-11-27T17:47:29.681512+00:00`. The local record has the request sent at 17:48:04Z and completed at 17:48:06Z; the 35-second difference is clock skew between the server and the local machine |
+| Estimated benchmark spend | $1.852024 |
+
+The certificate page asks for a score "above 30%", and **75% clears it**.
+
+Two numbers, two meanings:
+
+- **75%** is the benchmark score: correct answers over all 20 questions.
+- **100%** is accuracy among the 15 answers actually submitted.
+
+The five missing answers are an **external limitation**: their input files were unavailable from the official API. Nothing here shows the agent would have answered them correctly; they count as wrong, and the score is 75%.
+
+The submitted answers are byte-identical to the persisted attempt records, verified by hash; none was edited or regenerated. The figures in the rest of this chapter describe what the agent *did*. Answer correctness comes from the server response above, which reports counts only, not which question was right.
 
 All cost figures are **estimates** computed by the application from configured prices and reported usage, not provider invoices.
 
@@ -84,7 +109,7 @@ All five failures are the questions that declare an attachment. For each, the of
 
 ### The expenditure governor at work
 
-One task reached the $0.50 task ceiling's admission check. Its ledger had committed about $0.357. The next research request was estimated at $0.084, and the reserved forced-answer request at $0.073. Admitting the research request would have committed about $0.514, over the ceiling, so it was **refused before it was sent**. The reserved forced-answer path then produced an answer from the evidence gathered so far, and the task finished at $0.39084, under its ceiling.
+One task reached the $0.50 task ceiling's admission check. Its ledger had committed about $0.357. The next research request was estimated at $0.084, and the reserved forced-answer request at $0.073. Admitting the research request would have committed about $0.514, over the ceiling, so it was **refused before it was sent**. The reserved forced-answer path then produced an answer from the evidence gathered so far, and the task finished at $0.39084, under its ceiling. **That answer was correct.** The server reports counts, not per-question results, but all 15 submitted answers were correct and this task's answer was one of them.
 
 Deterministic Rust code made this decision from recorded numbers, not the model. The reserve exists so that a refusal still leaves room for an answer ([ADR-0011](adr/0011-execution-budget-scopes.md), [09](09-deterministic-vs-probabilistic.md)).
 
@@ -112,7 +137,7 @@ Raw results, traces, answers and submission previews stay in the local, git-igno
 | Calculator, chess, documents, Python sandbox | local | yes | yes | yes (offline smoke) |
 | Audio transcription | OpenAI or Groq | yes | partly (ledger) | no: disabled |
 | Video analysis | Gemini | yes | partly (ledger) | no: disabled |
-| Scoring API | official | yes | yes (mock) | `GET /questions`, `GET /files` (404s); `POST /submit` not called |
+| Scoring API | official | yes | yes (mock) | `GET /questions`, `GET /files` (404s), `POST /submit` (one attempt, succeeded) |
 | Hugging Face OAuth / hosted app | Space | yes | yes (mock OIDC) | no: the Space cannot run on its hardware (see [12](12-deployment.md#hosting-status)) |
 
 ## Staged plan (as planned before the baseline)
@@ -235,7 +260,7 @@ Only the full agent's run (or an improved re-run) is submitted, **once**. The ot
 
 | Run id | Label | Model | Answered | After limit | No answer | Failed | Mean time | Tokens in/out | Est. cost | Official score |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `20261127T162418Z-b606bf` | `sonnet-gateway-baseline-20` | `anthropic/claude-sonnet-5-5` (openai-chat) | 14 | 1 | 0 | 5 (attachments unavailable) | 6.5 s | 426,627 / 9,877 | $1.85 | pending |
+| `20261127T162418Z-b606bf` | `sonnet-gateway-baseline-20` | `anthropic/claude-sonnet-5-5` (openai-chat) | 14 | 1 | 0 | 5 (attachments unavailable) | 6.5 s | 426,627 / 9,877 | $1.85 | **75%** (15/20; 15/15 submitted correct) |
 
 ## Expectations (assumptions, not results)
 
@@ -250,4 +275,4 @@ Coverage by capability, if every service is configured:
 | Video | 2 | Needs a Gemini key; without one, these are probably wrong |
 | Chess image | 1 | Hard: depends on the model transcribing the board into FEN correctly |
 
-A capable model with search should clear 30% comfortably. That is a hypothesis to test, not a claim.
+A capable model with search should clear 30% comfortably. That was a hypothesis when written; the official result (75%) is above.

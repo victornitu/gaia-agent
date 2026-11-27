@@ -212,3 +212,17 @@ A focused corrective pass after the independent review of the gateway work (acce
 - **Hosting.** The Space had inherited ZeroGPU hardware from the course template. ZeroGPU is Gradio-only, and moving to CPU Basic needed a PRO subscription. The owner paused the Space and kept it as the public code link. Once `main` was pushed, Hugging Face moved it from `PAUSED` to `CONFIG_ERROR` ("ZeroGPU is only available on Gradio SDK"), so the platform now states the restriction itself. The source stays public and nothing runs. Hosted runtime verification is blocked by the platform, not by the application ([12](12-deployment.md#hosting-status)).
 - **Push authentication.** The first push after the rename failed because the SSH agent held no key that Hugging Face recognised. Nothing reached the remote; the push was repeated once the owner loaded the key.
 - **Exit codes in pipelines.** A `git push … | tail` hid the failure, and the next command in the chain ran. The lesson from the second review applies to release scripts too: capture the exit status, never the last stage of a pipe.
+
+## 2026-11-27 — Official result: 75%
+
+The owner submitted the reviewed candidate once (`8190882c…`, attempt 1). The server answered:
+
+> Score calculated successfully: 15/20 total questions answered correctly (15 valid tasks attempted). High score updated on leaderboard.
+
+- **75%** official score; **15 of 15 submitted answers correct**, so 100% accuracy among submitted answers.
+- The five unanswered questions were the attachment questions the official API could not serve. They remain an external limitation and count as wrong. Nothing shows the agent would have answered them.
+- **The forced answer was right.** The task whose research the cost governor stopped at the $0.50 ceiling answered from its reserve, and that answer is among the 15 correct ones. The deterministic budget cut the research, and the reserve still produced a correct answer.
+- **Provenance held end to end.** The submitted answers are byte-identical to the persisted attempt records. The `agent_code` link pins `v0.1.0` = `4b7651b`, the exact evaluated source, and the local submission record states `succeeded` with the server's response verbatim. The server's timestamp is 35 s earlier than the local send time: clock skew, recorded rather than adjusted.
+- Closeout: `rust-rig-agent` was deleted locally and on the Space. It was fully merged into `main`, and the tag preserves its last commit.
+
+One run of one model is a data point, not a distribution. The follow-ups in [16](16-limitations-and-roadmap.md#follow-up-improvements-recorded-at-the-v010-release-not-started) say how to make the next run more informative.

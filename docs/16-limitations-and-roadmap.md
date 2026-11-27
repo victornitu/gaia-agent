@@ -6,7 +6,7 @@ Updated after the [first](17-independent-review-and-remediation.md) and [second]
 
 | Area | Limitation |
 | --- | --- |
-| Evidence | One live 20-question baseline (75% answer coverage) and no official score. Coverage is not accuracy; the certificate threshold ("above 30%") is neither reached nor verified until the scoring API answers |
+| Evidence | One live 20-question run, officially scored **75%** (15/20; all 15 submitted answers correct). That is one run of one model: no variance estimate, no repeat, no comparison. The score cannot say how the agent would fare on the 5 attachment questions |
 | Benchmark inputs | All five attachment questions were unanswerable: the official `GET /files/{task_id}` returned HTTP 404 for each (reproduced with `curl`). The agent does not fetch attachments from unofficial sources, so these questions stay unanswered while the outage lasts |
 | Failure taxonomy | A task failed by an upstream input outage and a task failed by the agent share the status `failed`; only the error text tells them apart |
 | Hosting | The public Space serves only as the source repository. It still requests ZeroGPU hardware, which is Gradio-only; since the Docker configuration was pushed, Hugging Face reports `CONFIG_ERROR` and nothing runs. Switching to CPU Basic was refused without a PRO subscription, which the owner declined. Hosted runtime verification is therefore blocked by the platform's hardware and subscription rules, not by an application regression. Local execution is the operational environment |
@@ -64,7 +64,7 @@ Recorded during release consolidation, deliberately not implemented in that pass
 - Optional: an opt-in `doctor --discover` reading `/v1/models` (advisory only).
 - Record-and-replay (`rig-cassette`) of real gateway exchanges as regression fixtures.
 
-1. ~~**Run the benchmark**~~ (done: baseline `20261127T162418Z-b606bf`). Next: the official submission (owner decision), then answer quality.
+1. ~~**Run the benchmark**~~ and ~~**submit**~~ (done: baseline `20261127T162418Z-b606bf`, officially 75%). Next: the follow-ups above, starting with F1 and F2 so that an attachment outage is visible before a run.
 2. **Native amd64 CI run** of `scripts/check.sh` (procedure in [11](11-testing.md#native-amd64-validation-procedure)).
 3. **Replay tests** with `rig-cassette`, recording one real run so prompt and budget changes become regression-testable for free.
 4. **Parser isolation**: run document parsers in a subprocess with an rlimit (memory and CPU), or a wasm build of the parsers.

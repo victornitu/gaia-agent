@@ -31,20 +31,20 @@ The original history (21 commits) is preserved. Development happened on the bran
 | 8 Hardening | Security tests, quality gates, `cargo audit` | ✅ done (see [11-testing](11-testing.md)) |
 | 8b Independent review | Verify and remediate P1/P2 findings; regression tests; `cargo deny`; `scripts/check.sh` | ✅ done (see [17](17-independent-review-and-remediation.md)) |
 | 8c Second independent review | Shared task ledger, durable attempt lifecycle, scheduler, authoritative history, fail-closed storage, build provenance, copyleft replacement, `smoke` command | ✅ done (see [19](19-second-independent-review.md)) |
-| 9 Benchmarking | Smoke run, full run, comparison experiments | ✅ live smoke checks on three protocols and a full 20-question baseline (`v0.1.0`, see [13](13-benchmark-results.md)); ⏳ official submission awaits the owner; comparisons not started |
+| 9 Benchmarking | Smoke run, full run, comparison experiments | ✅ live smoke checks on three protocols, a full 20-question baseline, and the **official score: 75%** (15/20; 15/15 submitted answers correct), see [13](13-benchmark-results.md); comparisons not started |
 | 11 Release | Tag `v0.1.0`, integrate into `main`, rename the Space, documentation, submission dry run | ✅ done 2026-11-27 |
 | 10 Education | Docs, learning guide, journal, ADRs, examples | ✅ done |
 
 ## Status at v0.1.0 (2026-11-27)
 
 - **Evaluated implementation:** tag `v0.1.0` → `4b7651b46e776668d3d53dbb76150e14edaf7b69`, publicly at <https://huggingface.co/spaces/victornitu/gaia-agent/tree/4b7651b46e776668d3d53dbb76150e14edaf7b69>.
-- **Baseline:** run `20261127T162418Z-b606bf`: 15 of 20 questions answered (one after the cost limit), 5 unanswerable because the official attachment endpoint returns HTTP 404. Estimated spend $1.85. **No official score yet**, and coverage is not accuracy.
+- **Baseline and official result:** run `20261127T162418Z-b606bf`, submitted once (attempt 1, succeeded). **75% official score**: 15 of 20 correct, 15 of 15 submitted answers correct, including the one produced by the forced-answer reserve. The 5 unanswered questions were blocked by the official attachment endpoint (HTTP 404). Estimated spend $1.85.
 - **Operations:** local execution with the CLI. The Space is the public source repository only. It does not run (`CONFIG_ERROR`: ZeroGPU is Gradio-only).
 
 ## Owner actions remaining
 
-1. **Official submission.** Review the dry-run candidate, then authorise exactly that candidate (command in [12 § Owner checklist](12-deployment.md#owner-checklist)). Record the server's response verbatim in [13](13-benchmark-results.md).
-2. **After the score:** decide whether `rust-rig-agent` can be deleted. It is kept until then.
+1. ✅ **Official submission** (2026-11-27, attempt 1): 75%. Response recorded verbatim in [13](13-benchmark-results.md#official-result).
+2. ✅ **`rust-rig-agent`** deleted after the score was recorded: it was fully contained in `main`, and its last commit is preserved by the tag `v0.1.0`.
 3. **Optional:** the follow-up experiments F1–F11 in [16](16-limitations-and-roadmap.md#follow-up-improvements-recorded-at-the-v010-release-not-started), each as a new run.
 
 ## Blocked items and owner actions (historical, before the live runs)

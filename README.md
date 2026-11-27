@@ -18,12 +18,13 @@ My final assignment for Unit 4 of the [Hugging Face Agents Course](https://huggi
 
 The guiding principle: **deterministic by default, probabilistic where necessary.** The model (Claude Sonnet 5.5 by default) reads the question, plans, picks tools and writes the answer. Rust code does everything else: HTTP, parsing, arithmetic, budgets, retries, security checks, persistence and submission.
 
-> **Status (v0.1.0, 2026-11-27):** first live baseline complete, **official score pending**.
+> **Status (v0.1.0, 2026-11-27): officially scored 75%** (15 of 20 correct). All 15 submitted answers were correct, which is 100% accuracy among submitted answers.
 >
 > - The evaluated implementation is tag [`v0.1.0`](https://huggingface.co/spaces/victornitu/gaia-agent/tree/4b7651b46e776668d3d53dbb76150e14edaf7b69) (commit `4b7651b`).
 > - All three inference protocols were verified live: completion, full tool round trips and vision.
-> - On the 20 questions, 15 were answered. The other 5 were unanswerable because the official attachment endpoint returns HTTP 404. Estimated spend was $1.85.
-> - Answer coverage is not accuracy: only the scoring API can say how many answers are right.
+> - The other 5 questions could not be attempted: the official attachment endpoint returned HTTP 404 for each. That is an external limitation, not evidence the agent would have answered them.
+> - One answer came from the forced-answer reserve after the cost governor refused further research. It was correct.
+> - Estimated spend was $1.85; one submission, first attempt.
 >
 > Details: [docs/13](docs/13-benchmark-results.md). Status and owner actions: [docs/00](docs/00-implementation-plan.md).
 >

@@ -11,7 +11,7 @@
 | [0007](0007-code-execution-policy.md) | Python only inside WASI/wasmtime, per-run deadlines | Accepted; tests executed (amended 2026-11-26) |
 | [0008](0008-deterministic-security-boundaries.md) | All security controls outside the model | Accepted (amended 2026-11-26) |
 | [0009](0009-authentication-authorization.md) | HF OIDC + admin allow-list + CSRF | Accepted |
-| [0010](0010-hugging-face-deployment.md) | Docker Space, single binary | Accepted (deployment pending approval) |
+| [0010](0010-hugging-face-deployment.md) | Docker Space, single binary | Accepted (source published; hosted runtime blocked by Space hardware) |
 | [0011](0011-execution-budget-scopes.md) | Run, task and attempt budget scopes; one task ledger; unknown-cost policy | Accepted (amended 2026-11-27) |
 | [0012](0012-atomic-submission.md) | Candidate-bound, atomically acquired submission; whole-history rule | Accepted (amended 2026-11-27) |
 | [0013](0013-benchmark-integrity-policy.md) | Benchmark integrity: instruction, enforcement, evidence | Accepted |

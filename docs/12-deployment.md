@@ -90,7 +90,7 @@ Earlier pass (2026-11-26):
 
 ## Owner checklist
 
-Status at `v0.1.0` (2026-11-27). Steps 1–5 are done; the rest need you.
+Status at `v0.1.0` (2026-11-27): every step is done.
 
 1. ✅ Review and verify: `scripts/check.sh --docker`, exit 0.
 2. ✅ Credentials, locally only, in the git-ignored `.env`: a gateway credential (`AGENT_API_KEY`) and `TAVILY_API_KEY`. None are stored on the Space.
@@ -104,13 +104,13 @@ Status at `v0.1.0` (2026-11-27). Steps 1–5 are done; the rest need you.
    ```bash
    ./target/release/gaia-agent submit --run-id 20261127T162418Z-b606bf --dry-run
    ```
-6. ⏳ Submit exactly the reviewed candidate (you type your username to confirm):
+6. ✅ Submit exactly the reviewed candidate (you type your username to confirm). Done once, attempt 1: **75%** ([13](13-benchmark-results.md#official-result)):
    ```bash
    ./target/release/gaia-agent submit --run-id 20261127T162418Z-b606bf --confirm --candidate <DIGEST> --attempt <N>
    ```
-   Record the server's response verbatim in [13-benchmark-results](13-benchmark-results.md).
-7. ⏳ Keep the Space public, as the course requires. Its runtime state (`CONFIG_ERROR`) does not affect the code link.
-8. ⏳ Delete `rust-rig-agent` only after the score is recorded, and only if you decide to.
+   The server's response is recorded verbatim in [13-benchmark-results](13-benchmark-results.md#official-result).
+7. ✅ Keep the Space public, as the course requires. Its runtime state (`CONFIG_ERROR`) does not affect the code link.
+8. ✅ `rust-rig-agent` deleted, locally and on the Space, after the score was recorded. Its last commit is the evaluated commit, preserved by the tag `v0.1.0` and contained in `main`.
 
 ## Inference gateways and containers
 
