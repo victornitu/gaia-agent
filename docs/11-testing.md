@@ -45,6 +45,14 @@ Earlier inventories (84 tests, then 160) are historical. The numbers below are f
 | Release build | `cargo build --release --locked` | exit 0 |
 | Examples | `cargo build --examples --locked`, then each of the three examples | exit 0 |
 
+## Release verification (2026-11-27, `v0.1.0` = `4b7651b`)
+
+| Environment | Command | Result |
+| --- | --- | --- |
+| **macOS 26 arm64**, rustc 1.100.0, Docker 29.9.2 | `scripts/check.sh --docker` on `main` = the evaluated commit | exit 0: fmt, clippy `-D warnings`, **266 passed, 0 failed, 0 ignored** (sandbox required), audit, deny, notices, release build, the three examples (offline mock model), Docker build, container `doctor` (sources `ffc10474…cfb4e`, commit `4b7651b`) |
+| **Linux arm64** | not re-run in this pass | 266 passed at `67887b6` (below). `4b7651b` changes no build input |
+| Live, paid | not run in this pass | Results of the live session: [13](13-benchmark-results.md) |
+
 ## Gateway-review baseline (2026-11-27, code at `67887b6`)
 
 | Environment | Command | Result |
@@ -72,8 +80,8 @@ Earlier inventories (84 tests, then 160) are historical. The numbers below are f
 On any x86_64 Linux machine with Docker (or a CI runner):
 
 ```bash
-git clone --branch rust-rig-agent https://huggingface.co/spaces/victornitu/Final_Assignment_Template
-cd Final_Assignment_Template
+git clone --branch v0.1.0 https://huggingface.co/spaces/victornitu/gaia-agent
+cd gaia-agent
 scripts/fetch-python-wasm.sh
 docker run --rm -v "$PWD":/src -w /src -e REQUIRE_PYTHON_SANDBOX=1 \
   rust:1.100-slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126 \
@@ -109,10 +117,10 @@ First review:
 
 ## What is not covered
 
-- Live provider and gateway behaviour (credentials needed). The three protocols are mock-tested; through the operator's LiteLLM gateway only basic completion has been verified by hand (curl). Tool calling, multi-turn tool results, vision, caching and reasoning through the gateway await `smoke --strict` (commands in [20 §D](20-inference-gateways-and-api-protocols.md#d-litellm-integration-tutorial)).
+- Live provider and gateway behaviour in the automated suite. The suite is mock-only by design. Live results come from `smoke --strict` and the baseline run, recorded in [13](13-benchmark-results.md), not from `cargo test`. Caching and reasoning parameters remain unverified live.
 - Live provider behaviour (credentials needed). Record-and-replay with `rig-cassette` is the next step.
 - The live OIDC flow against huggingface.co, and cookies inside the Space iframe.
-- `web_search`, `youtube_video` and transcription against their real APIs (the `smoke` command exists for that; it needs credentials and an authorised envelope). `wikipedia` and `fetch_url` were checked live with `smoke`.
+- Transcription and Gemini video analysis against their real APIs (disabled). `web_search`, `wikipedia`, `fetch_url` and `youtube_video` metadata were exercised live in the 2026-11-27 smoke checks and baseline.
 - Transcription and video metering end to end: their clients have no mock endpoint; the ledger rules are unit-tested and the call sites are one line each.
 - Cancellation exactly at the moment of persistence (covered structurally: the save is not cancellable).
 - A parser hang past `PARSE_TIMEOUT` (no reliable synthetic hang input).

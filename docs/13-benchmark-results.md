@@ -1,36 +1,123 @@
 # 13 — Benchmark results
 
-## Status: no live evaluation has been run
+## Status: first live baseline (v0.1.0), official score pending
 
-No session so far (development 2026-11-25/26, first remediation 2026-11-26, second corrective pass 2026-11-27) has had **model-provider or search credentials**, so no question has been answered by a real model. Nothing below is a measured result. **No official score exists.** The Unit 4 introduction page states the threshold: "your agent needs to score 30% or higher on the benchmark". Which API response field (and denominator) that corresponds to is not documented.
+> **Answer coverage is not accuracy.** Everything below measures what the agent *did*: which questions it answered, how many requests and tool calls it made, what it spent. None of it says whether an answer is correct. **No official score has been obtained.** The certificate page asks for a score "above 30%".
 
-What *has* been verified:
+All cost figures are **estimates** computed by the application from configured prices and reported usage, not provider invoices.
 
-- The scoring API serves 20 Level 1 questions (live `GET /questions`, 2026-11-26).
-- The whole pipeline, end to end, with scripted and mock-served models: questions, attachments, tools, the task ledger, durable attempt starts, crash recovery, resume, candidate, submission against a mock ([11](11-testing.md)).
-- The real Anthropic wire format against a mock server, priced from the catalog.
-- Manually, by the operator (2026-11-27): basic completion through their LiteLLM gateway with `global.anthropic.claude-sonnet-5-5` over Chat Completions, Responses and Anthropic Messages (curl, outside this application). Tool calling, vision, caching and reasoning through the gateway are **not** verified yet.
-- Live, without credentials (`gaia-agent smoke`, 2026-11-27): public page retrieval (example.com) and a historical Wikipedia revision; the offline calculator, chess, document and Python checks.
+### Evaluated implementation
 
-## Readiness
+| Item | Value |
+| --- | --- |
+| Repository | <https://huggingface.co/spaces/victornitu/gaia-agent> (renamed from `victornitu/Final_Assignment_Template` on 2026-11-27; the old URL redirects) |
+| Baseline tag | `v0.1.0` (annotated) → commit `4b7651b46e776668d3d53dbb76150e14edaf7b69` |
+| Public source at that commit | <https://huggingface.co/spaces/victornitu/gaia-agent/tree/4b7651b46e776668d3d53dbb76150e14edaf7b69> |
+| Build-input digest | `ffc10474111e5a809cc0f3ddc86918188241483f4b9820a6848d913ffc8cfb4e` (sources not dirty) |
+| Experiment fingerprint | `8af891401a2548dc309103094078cdaf0a56af88a1c1ce1bc311e5003bf106c8` |
+| Versions | gaia-agent 0.1.0, Rig 0.47.1, rustc 1.100.0 |
 
-| Capability | Service | Implemented | Offline tested | Configured | Live verified |
-| --- | --- | --- | --- | --- | --- |
-| Rig completion, answer protocol | Anthropic (`anthropic/claude-sonnet-5-5`) | yes | yes (mock wire) | **no key** | no |
-| Typed tool calling | the model plus local tools | yes | yes | **no key** | no |
-| Web search | Tavily or Brave | yes | yes (mock) | **no key** | no |
-| Page retrieval | public HTTP | yes | yes | yes | **yes** (smoke) |
-| Historical Wikipedia | MediaWiki API | yes | partly | yes | **yes** (smoke) |
-| Calculator, chess | local | yes | yes | yes | yes (offline) |
-| Spreadsheet, document extraction | local | yes | yes | yes | yes (offline) |
-| Python sandbox | WASI CPython | yes | yes (12 tests) | yes | yes (offline) |
-| Image understanding | vision-capable model | yes | yes (mock) | **no key** | no |
-| Audio transcription | OpenAI or Groq | yes | partly (ledger) | **no key** | no |
-| Video analysis | Gemini | yes | partly (ledger) | **no key** | no |
-| Scoring API | official | yes | yes (mock) | public | `GET /questions` only |
-| Hugging Face OAuth | Space | yes | yes (mock OIDC) | Space only | no |
+Later commits on `main` change documentation only. The build inputs (`Cargo.toml`, `Cargo.lock`, `build.rs`, `src/`, `templates/`) are byte-identical to the tag, so a build of `main` reports the same digest. The tag, not `main`, is the evaluated implementation.
 
-## Staged plan
+### Live capability verification (2026-11-27)
+
+The same model (`anthropic/claude-sonnet-5-5`) was reached through a standard API-compatible inference gateway on the operator's machine, once per protocol, with `smoke --strict`:
+
+| Check | OpenAI Chat Completions | OpenAI Responses | Anthropic Messages |
+| --- | --- | --- | --- |
+| Completion (answer protocol) | passed, 1 request | passed, 1 request | passed, 1 request |
+| Typed tool calling, complete round trip (random code read through a tool, then answered exactly) | passed, 2 requests | passed, 2 requests | passed, 2 requests |
+| Vision (synthetic image) | passed, 2 requests | passed, 2 requests | passed, 2 requests |
+
+Nine passed paid checks, 15 model requests, **$0.11796** estimated in total. Two earlier Chat Completions attempts in the same session never reached the gateway (a connection error before any response). They recorded $0.1025 of *reserved* cost, because usage was incomplete, and are excluded from the total above. Counting them, all paid inference smoke attempts total an estimated $0.2205.
+
+Also live: web search (Tavily, one call, $0.10 estimated), page retrieval, a historical Wikipedia revision, and the offline calculator, chess, document and Python checks. Smoke reports record the protocol and costs but not the source commit. That they ran on the evaluated code is the operator's statement, not something the report proves.
+
+### Controlled runs before the baseline
+
+| Run | Label | Questions | Outcome |
+| --- | --- | --- | --- |
+| `20261127T161220Z-2a084d` | `sonnet-gateway-smoke-3` | 3 (selection policy below) | 2 answered. The attachment question failed (HTTP 404). The run was re-entered later with the same source, and that task's second attempt was recorded as attempt 2 next to the first: **durable attempt history and resume, exercised live** |
+| `20261127T162050Z-3a2155` | `sonnet-gateway-attachment-smoke` | 1 | failed: attachment HTTP 404 |
+
+A run's `resumes` list records only resumes **after a source change** (`resume --allow-source-change`). It is empty for all three runs, as expected: no source changed.
+
+### Full benchmark baseline
+
+Run `20261127T162418Z-b606bf`, label `sonnet-gateway-baseline-20`. Single pass: no task needed a second attempt, and the run was not resumed.
+
+| Setting | Value |
+| --- | --- |
+| Model / protocol | `anthropic/claude-sonnet-5-5` / `openai-chat` through the gateway |
+| Tools | `web_search` (Tavily), `fetch_url`, `wikipedia`, `calculator`, `chess_analysis`, `read_attachment`, `youtube_video` (metadata only), `run_python` |
+| Disabled | audio transcription, video analysis |
+| Ceilings | $0.50 per task, $10 per run; concurrency 1; 24 turns, 30 tool calls, 32 model requests, 600,000 tokens per task |
+
+| Metric | Value |
+| --- | ---: |
+| Questions selected / completed | 20 / 20 |
+| Answered normally | 14 |
+| Answered after a limit (forced answer) | 1 |
+| Failed | 5 |
+| Answer coverage | 15 / 20 = 75% |
+| Coverage among questions whose attachment was available (or had none) | 15 / 15 = 100% |
+| Input / output tokens | 426,627 / 9,877 |
+| Model requests / tool calls | 50 / 40 |
+| Requests without usage | 0 |
+| Estimated spend | **$1.852024** (inference $0.952024 + search 9 × $0.10 = $0.90) |
+| Recorded task time (sum) | 130,479 ms (mean 6.5 s per task) |
+
+Tool reliability:
+
+| Tool | Calls | Failed | Failure causes |
+| --- | ---: | ---: | --- |
+| `fetch_url` | 16 | 4 | two HTTP 404 (an educational site's moved pages), one HTTP 403 (a sports-statistics site refusing automated clients), one invalid relative URL written by the model |
+| `web_search` | 9 | 0 | |
+| `wikipedia` | 13 | 0 | |
+| `youtube_video` | 2 | 0 | |
+
+Every failed tool call was returned to the model as a structured result; none ended a task.
+
+### The attachment outage
+
+All five failures are the questions that declare an attachment. For each, the official scoring API answered `GET /files/{task_id}` with **HTTP 404** ("No file path associated with task_id"). This was reproduced independently with `curl`. The agent refused to guess: the task failed before any model request and cost nothing. Missing attachments were **not** fetched from unofficial sources (see [ADR-0013](adr/0013-benchmark-integrity-policy.md)). These five questions stay unanswered in the submission candidate.
+
+### The expenditure governor at work
+
+One task reached the $0.50 task ceiling's admission check. Its ledger had committed about $0.357. The next research request was estimated at $0.084, and the reserved forced-answer request at $0.073. Admitting the research request would have committed about $0.514, over the ceiling, so it was **refused before it was sent**. The reserved forced-answer path then produced an answer from the evidence gathered so far, and the task finished at $0.39084, under its ceiling.
+
+Deterministic Rust code made this decision from recorded numbers, not the model. The reserve exists so that a refusal still leaves room for an answer ([ADR-0011](adr/0011-execution-budget-scopes.md), [09](09-deterministic-vs-probabilistic.md)).
+
+### Evidence audit (release pass, 2026-11-27)
+
+The figures above were recomputed from the local run manifest, the 20 attempt records and the smoke reports. They agree with the operator's summary, with these clarifications:
+
+1. The smoke total is $0.11796. An earlier summary truncated it to $0.1179.
+2. The two failed connection attempts above were not in that summary.
+3. Smoke reports do not record the source commit.
+4. The Linux arm64 test pass (266 passed) ran at `67887b6`. The evaluated commit `4b7651b` differs from it only in documentation, `README.md` and `.env.example`, none of which is a build input.
+
+Raw results, traces, answers and submission previews stay in the local, git-ignored `data/` directory and are not published.
+
+## Readiness (after the baseline)
+
+| Capability | Service | Implemented | Offline tested | Live verified |
+| --- | --- | --- | --- | --- |
+| Rig completion, answer protocol | gateway, three protocols | yes | yes (mock wire) | **yes** (smoke, baseline) |
+| Typed tool calling, full round trip | the model plus local tools | yes | yes | **yes**, all three protocols |
+| Image input | vision-capable model | yes | yes (mock) | **yes**, all three protocols |
+| Web search | Tavily | yes | yes (mock) | **yes** (smoke, 9 calls in the baseline) |
+| Page retrieval | public HTTP | yes | yes | **yes** |
+| Historical Wikipedia | MediaWiki API | yes | partly | **yes** |
+| Calculator, chess, documents, Python sandbox | local | yes | yes | yes (offline smoke) |
+| Audio transcription | OpenAI or Groq | yes | partly (ledger) | no: disabled |
+| Video analysis | Gemini | yes | partly (ledger) | no: disabled |
+| Scoring API | official | yes | yes (mock) | `GET /questions`, `GET /files` (404s); `POST /submit` not called |
+| Hugging Face OAuth / hosted app | Space | yes | yes (mock OIDC) | no: the Space cannot run on its hardware (see [12](12-deployment.md#hosting-status)) |
+
+## Staged plan (as planned before the baseline)
+
+Kept as written before the live runs: stages B′, C, D, F and G were executed as described in the results above. Stage E (audio and video) was skipped.
 
 Each stage starts only when the stage before it passed, and uses only capabilities verified there. Costs are **estimates** from list prices; set a provider-side limit before stage B (see [I](#owner-prerequisites)).
 
@@ -144,11 +231,11 @@ Never paste API keys into a chat and never commit them. Locally, put them in `.e
 
 Only the full agent's run (or an improved re-run) is submitted, **once**. The others are compared on completion rate, tool failures, durations and cost, never on correctness. Each experiment is its own run with its own recorded identity.
 
-## Results table (to fill in)
+## Results table
 
 | Run id | Label | Model | Answered | After limit | No answer | Failed | Mean time | Tokens in/out | Est. cost | Official score |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| — | — | — | — | — | — | — | — | — | — | — |
+| `20261127T162418Z-b606bf` | `sonnet-gateway-baseline-20` | `anthropic/claude-sonnet-5-5` (openai-chat) | 14 | 1 | 0 | 5 (attachments unavailable) | 6.5 s | 426,627 / 9,877 | $1.85 | pending |
 
 ## Expectations (assumptions, not results)
 

@@ -18,7 +18,16 @@ My final assignment for Unit 4 of the [Hugging Face Agents Course](https://huggi
 
 The guiding principle: **deterministic by default, probabilistic where necessary.** The model (Claude Sonnet 5.5 by default) reads the question, plans, picks tools and writes the answer. Rust code does everything else: HTTP, parsing, arithmetic, budgets, retries, security checks, persistence and submission.
 
-> **Status:** see [docs/13-benchmark-results.md](docs/13-benchmark-results.md) for the latest verified results and [docs/00-implementation-plan.md](docs/00-implementation-plan.md) for what is done, what is blocked and what needs owner action.
+> **Status (v0.1.0, 2026-11-27):** first live baseline complete, **official score pending**.
+>
+> - The evaluated implementation is tag [`v0.1.0`](https://huggingface.co/spaces/victornitu/gaia-agent/tree/4b7651b46e776668d3d53dbb76150e14edaf7b69) (commit `4b7651b`).
+> - All three inference protocols were verified live: completion, full tool round trips and vision.
+> - On the 20 questions, 15 were answered. The other 5 were unanswerable because the official attachment endpoint returns HTTP 404. Estimated spend was $1.85.
+> - Answer coverage is not accuracy: only the scoring API can say how many answers are right.
+>
+> Details: [docs/13](docs/13-benchmark-results.md). Status and owner actions: [docs/00](docs/00-implementation-plan.md).
+>
+> **This Space does not run** (Hugging Face reports a configuration error: ZeroGPU hardware is Gradio-only). It is the public source repository; the agent runs locally (see [Docker / Hugging Face Space](#docker--hugging-face-space)).
 
 ## Architecture at a glance
 
@@ -71,7 +80,7 @@ By default the model is reached through Rig's catalog: `AGENT_MODEL=anthropic/cl
 AGENT_MODEL=anthropic/claude-sonnet-5-5          # what the model is (metadata, capabilities)
 AGENT_PROTOCOL=openai-chat                       # openai-chat | openai-responses | anthropic-messages
 AGENT_BASE_URL=http://127.0.0.1:4000             # API root; /v1 is added per protocol
-AGENT_REMOTE_MODEL_ID=global.anthropic.claude-sonnet-5-5   # sent verbatim
+AGENT_REMOTE_MODEL_ID=example-gw/claude-sonnet-5-5   # sent verbatim
 AGENT_MODEL_PRICING=catalog                      # or AGENT_MODEL_*_USD_PER_MTOK
 # export AGENT_API_KEY=...                       # the gateway's own credential
 ```
@@ -115,7 +124,11 @@ docker build -t gaia-agent .
 docker run --rm -p 7860:7860 --env-file .env -e AUTH_MODE=disabled gaia-agent
 ```
 
-To deploy, set the API keys as Space **secrets** and push this repository to the Space remote. Full steps, constraints and what persists are in [docs/12-deployment.md](docs/12-deployment.md).
+The image runs anywhere Docker does.
+
+The hosted Space at <https://huggingface.co/spaces/victornitu/gaia-agent> **does not run**. It still has the ZeroGPU hardware inherited from the course template, and since this Docker configuration was pushed, Hugging Face reports `CONFIG_ERROR`: "ZeroGPU is only available on Gradio SDK". Moving it to CPU hardware requires a PRO subscription.
+
+The Space therefore serves only as the public source repository, and evaluation runs locally with the CLI. This is a platform restriction, not an application defect. Constraints, what persists, and how it would be deployed on suitable hardware are in [docs/12-deployment.md](docs/12-deployment.md#hosting-status).
 
 ## Benchmark integrity
 

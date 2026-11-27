@@ -182,7 +182,7 @@ let text = model.call(TranscriptionRequestBuilder::new(bytes).filename(Some(name
 
 ## 13. Custom endpoints: `ProviderConfig` instead of the catalog
 
-`Catalog::connect_with` reaches a model at its vendor's endpoint. `ConnectOptions` can change the protocol **family** (`.format(Format::Anthropic)`) and the **base URL**. Verified in the 0.47.1 source (`providers/registry.rs`), it cannot choose the OpenAI **route** (Chat Completions vs Responses) or send a model id other than the reference's. For a gateway alias such as `global.anthropic.claude-sonnet-5-5` over Chat Completions, endpoint mode builds the configuration explicitly:
+`Catalog::connect_with` reaches a model at its vendor's endpoint. `ConnectOptions` can change the protocol **family** (`.format(Format::Anthropic)`) and the **base URL**. Verified in the 0.47.1 source (`providers/registry.rs`), it cannot choose the OpenAI **route** (Chat Completions vs Responses) or send a model id other than the reference's. For a gateway alias such as `example-gw/claude-sonnet-5-5` over Chat Completions, endpoint mode builds the configuration explicitly:
 
 ```rust
 // src/agent/model.rs::connect_endpoint (abridged)
@@ -190,7 +190,7 @@ let mut config = openai::OpenAIConfig::new(key)
     .with_base_url("http://127.0.0.1:4000/v1")
     .with_route(openai::Route::Chat);              // or Route::Responses
 let model: DynModel<Completion> = ProviderConfig::OpenAi(config)
-    .completion_model("global.anthropic.claude-sonnet-5-5",   // verbatim
+    .completion_model("example-gw/claude-sonnet-5-5",   // verbatim
                       inference_client()?,                    // no redirects; see §B.10 of 20
                       ModelFacts::new(claude_spec));          // canonical facts
 ```

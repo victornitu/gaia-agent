@@ -96,7 +96,7 @@ Versions are those in `Cargo.lock`.
 
 ## Open questions
 
-- **[A] Pricing plan for Docker Spaces.** The docs say a paid plan is needed to *create* Docker Spaces. It is unverified whether changing `sdk:` on an existing free Space works.
+- **[V, 2026-11-27] Pricing plan for Docker Spaces.** Git accepted a push changing `sdk:` to `docker` on the existing free Space. The Space kept its ZeroGPU hardware, and Hugging Face then reported `CONFIG_ERROR` ("ZeroGPU is only available on Gradio SDK"). Moving to CPU Basic required a PRO subscription. See [12 § Hosting status](12-deployment.md#hosting-status).
 - **[A] HF ID-token claims.** I assume `preferred_username` is the HF username, as the OIDC standard and HF's docs suggest. This is untested live because no OAuth app is available locally.
 - **[A] Gemini model name.** `gemini-3.8-flash` comes from Rig's constants and catalog, and accepting YouTube URLs is documented Gemini behaviour. Both are untested here (no key).
 - **[A] Scoring normalisation.** The course says "exact match"; GAIA's own scorer normalises numbers and lists. The agent follows GAIA's formatting rules, so it scores correctly under either.

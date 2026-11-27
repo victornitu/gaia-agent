@@ -1,12 +1,15 @@
 # 16 — Limitations and roadmap
 
-Updated after the [first](17-independent-review-and-remediation.md) and [second](19-second-independent-review.md) independent reviews.
+Updated after the [first](17-independent-review-and-remediation.md) and [second](19-second-independent-review.md) independent reviews, and after the first live baseline (`v0.1.0`, 2026-11-27; see [13](13-benchmark-results.md)).
 
 ## Limitations
 
 | Area | Limitation |
 | --- | --- |
-| Evidence | No live run and no official score; the course's certificate threshold ("30% or higher on the benchmark", Unit 4 introduction page) has not been reached or verified |
+| Evidence | One live 20-question baseline (75% answer coverage) and no official score. Coverage is not accuracy; the certificate threshold ("above 30%") is neither reached nor verified until the scoring API answers |
+| Benchmark inputs | All five attachment questions were unanswerable: the official `GET /files/{task_id}` returned HTTP 404 for each (reproduced with `curl`). The agent does not fetch attachments from unofficial sources, so these questions stay unanswered while the outage lasts |
+| Failure taxonomy | A task failed by an upstream input outage and a task failed by the agent share the status `failed`; only the error text tells them apart |
+| Hosting | The public Space serves only as the source repository. It still requests ZeroGPU hardware, which is Gradio-only; since the Docker configuration was pushed, Hugging Face reports `CONFIG_ERROR` and nothing runs. Switching to CPU Basic was refused without a PRO subscription, which the owner declined. Hosted runtime verification is therefore blocked by the platform's hardware and subscription rules, not by an application regression. Local execution is the operational environment |
 | Scoring | The server's score formula (denominator, unit) is not public; the app shows it verbatim and derives ratios with explicit denominators |
 | Cost | Estimates from catalog list prices and reported usage; abandoned requests may be billed; secondary-service prices are operator estimates; only a provider-side limit bounds real spend |
 | Budgets | Token and combined cost caps act on projections and can overshoot by one request; interrupted attempts are charged their full reservation (conservative, may over-state) |
@@ -22,10 +25,10 @@ Updated after the [first](17-independent-review-and-remediation.md) and [second]
 | Locks | Advisory `flock` assumes a local filesystem |
 | Persistence | Ephemeral disk on Spaces unless a Storage Bucket is mounted |
 | Provenance | The build-content digest is always recorded; the Git commit is `unknown` in images built by Hugging Face (no build arguments). A digest identifies sources, not a reproducible binary |
-| Live checks | `smoke` checks for the model, search, transcription and video have not been run (no credentials) |
+| Live checks | Model (three protocols), tool round trip, vision, search, retrieval: live-verified. Transcription and video: never run, deliberately disabled |
 | Calculator | A closed arithmetic language: no variables, units or symbolic algebra (use `run_python`) |
 | Providers | Only Anthropic is the intended default; other vendors share the same code path but are untested |
-| Inference gateways | Three protocols implemented and mock-tested; through the operator's LiteLLM gateway only basic completion has been verified (manually). Tool calling, vision, caching, reasoning and usage reporting through it are unverified until `smoke --strict` runs |
+| Inference gateways | Three protocols live-verified through one standard API-compatible gateway with one model: completion, typed tool calls with full round trips, vision and usage reporting. Prompt caching and reasoning parameters are not live-verified. Only Chat Completions was used for a full benchmark run |
 | Protocol coverage | Only OpenAI Chat Completions, OpenAI Responses and Anthropic Messages in endpoint mode; servers whose OpenAI API is not under `{root}/v1` are outside the base-URL convention; no streaming |
 | Model metadata | Operator assertions are not verified automatically; there is no machine-readable "verified" metadata source; `/v1/models` is not read by the application |
 | Gateway pricing | Estimates use operator or assumed catalog prices; gateway markups, discounts and upstream billing are invisible to the application |
@@ -37,11 +40,31 @@ Updated after the [first](17-independent-review-and-remediation.md) and [second]
 
 ## Roadmap
 
-- Run `smoke --strict` through the gateway for each protocol, then experiments A and B ([20 §G](20-inference-gateways-and-api-protocols.md#g-comparative-experiments)).
+### Follow-up improvements recorded at the v0.1.0 release (not started)
+
+Recorded during release consolidation, deliberately not implemented in that pass. Each change to the agent changes the experiment identity and needs a new run.
+
+| # | Improvement | Why |
+| --- | --- | --- |
+| F1 | **Free attachment-availability preflight** against the official API before a run | The five 404s would have been known before any spend or selection decision |
+| F2 | **Structured failure categories** separating upstream input failures (attachment unavailable, scoring API errors) from agent failures (limits, no answer, tool errors) | Today both are `failed` plus error text |
+| F3 | **Attachment-download timing and trace entries** | Failed downloads appear only as an error; no duration or HTTP status field in the trace |
+| F4 | **Consistent protocol serialization** in manifests and reports | The manifest records `open-ai-chat`, while configuration and smoke reports use `openai-chat` |
+| F5 | **Investigate HTML extraction warnings** seen during retrieval | Possible lost content on some pages |
+| F6 | **More targeted document retrieval** (section or page selection rather than whole pages) | Input tokens dominate cost: 426,627 in versus 9,877 out |
+| F7 | **Prompt-caching experiments** | Caching was off in the baseline (`prompt_cache: false`); repeated prefixes are the obvious saving |
+| F8 | **Dynamic tool registration experiments** (offer only the tools a question needs) | Smaller tool definitions per request; possibly fewer misdirected calls |
+| F9 | **Compare alternative models and protocols** ([20 §G](20-inference-gateways-and-api-protocols.md#g-comparative-experiments)) | Only one model over one protocol has a full run |
+| F10 | **Verify the search provider's actual pricing** | $0.10 per search is an operator estimate; search was 49% of the baseline's estimated spend |
+| F11 | **Harden the secondary audio and video transports** (no shared-client redirect replay, explicit timeouts verified live) before enabling them | Both services are disabled; their clients still use Rig's shared HTTP client (see Redirects above) |
+
+### Earlier roadmap
+
+- ~~Run `smoke --strict` through the gateway for each protocol~~ (done, 2026-11-27); experiments A and B remain ([20 §G](20-inference-gateways-and-api-protocols.md#g-comparative-experiments), F9).
 - Optional: an opt-in `doctor --discover` reading `/v1/models` (advisory only).
 - Record-and-replay (`rig-cassette`) of real gateway exchanges as regression fixtures.
 
-1. **Run the benchmark** (owner): stages B–G in [13-benchmark-results](13-benchmark-results.md); then turn attention to answer quality.
+1. ~~**Run the benchmark**~~ (done: baseline `20261127T162418Z-b606bf`). Next: the official submission (owner decision), then answer quality.
 2. **Native amd64 CI run** of `scripts/check.sh` (procedure in [11](11-testing.md#native-amd64-validation-procedure)).
 3. **Replay tests** with `rig-cassette`, recording one real run so prompt and budget changes become regression-testable for free.
 4. **Parser isolation**: run document parsers in a subprocess with an rlimit (memory and CPU), or a wasm build of the parsers.

@@ -47,10 +47,26 @@ The only scopes used are `openid profile`.
 | Sessions in memory | A restart signs you out; running tasks are lost but resumable (`Interrupted`) |
 | Free CPU Basic: 2 vCPU, 16 GB | Plenty: the agent is I/O-bound; wasmtime compiles the interpreter at startup (a few seconds) |
 | Free Spaces sleep when idle | A long evaluation keeps it awake through outbound activity; the UI may need a refresh after waking |
-| Docker Spaces "require a paid plan to create" | Unverified whether changing `sdk:` on an existing Space is affected. **Check before pushing.** |
+| Docker Spaces "require a paid plan to create" | Git accepted the push of `sdk: docker` to the existing free Space (2026-11-27). The Space keeps the hardware it had: see [Hosting status](#hosting-status) |
+| ZeroGPU is "exclusively compatible with the Gradio SDK" (spaces-zerogpu) | A Docker Space on ZeroGPU cannot run. Changing hardware to CPU Basic needed a PRO subscription for this Space |
 | Iframe cookies | Sign-in opens in a new tab; use the direct `*.hf.space` URL if cookies are blocked |
 
 An alternative that keeps the Space free: run the evaluation and submission locally with the CLI. The Space only needs to exist and be public, because `agent_code` must link to the code.
+
+## Hosting status
+
+**As of 2026-11-27, the Space is the public source repository, not a running application.**
+
+| Fact | Status |
+| --- | --- |
+| Space | <https://huggingface.co/spaces/victornitu/gaia-agent>, public; renamed from `victornitu/Final_Assignment_Template`, whose web and API URLs answer 307 to the new name |
+| Runtime | Paused by the owner before publication. Since `main` (with `sdk: docker`) was pushed, Hugging Face reports **`CONFIG_ERROR`: "ZeroGPU is only available on Gradio SDK"**. Nothing builds or runs |
+| Hardware | ZeroGPU (`zero-a10g`), inherited from the course template. Hugging Face documents ZeroGPU as Gradio-only, so the Docker image cannot run on it |
+| Hardware change | Refused by Hugging Face without a PRO subscription. The owner declined to subscribe for this project |
+| Consequence | Hosted runtime verification (OAuth sign-in, the web UI on the Space) is **blocked by the platform's hardware and subscription rules, not by an application regression**. The same image builds and passes `doctor` and the offline smoke checks locally ([Verification](#verification)) |
+| Operational environment | Local CLI on the owner's machine, with a private inference gateway the Space could not reach anyway (see [Inference gateways and containers](#inference-gateways-and-containers)) |
+
+Do not restart the Space, change its hardware, or create another Space to work around this. The course needs a public code link, which the public Space repository provides whatever its runtime state; see [07](07-gaia-api.md) for what the course says about `agent_code`.
 
 ## Verification
 
@@ -62,6 +78,8 @@ See also [11-testing](11-testing.md#second-review-baseline). Second-review pass 
 | linux/amd64 (`docker buildx`, emulated) | exit 0; listed at 59.7 MB by `docker image ls` (buildx-loaded image; the figure is not comparable with the arm64 one) | `x86_64`, uid 1000; notices present; `doctor`: the **same** sources digest `8aaf1e3f…`, sandbox loaded, `GET /questions` → 20; offline `smoke` checks passed (Python executed through wasmtime's x86-64 code); HTTP 200 public, 401 `/runs` |
 | Hugging Face Space | not done | not done |
 
+Release pass (2026-11-27, `v0.1.0` = `4b7651b`): `scripts/check.sh --docker` exit 0 on macOS arm64 (266 tests passed); arm64 image built with `GAIA_SOURCE_COMMIT`; container `doctor` reports sources `ffc10474…cfb4e`, commit `4b7651b`, sandbox loaded, `GET /questions` → 20, and ✗ only for credentials (none are in the image). Hugging Face Space: blocked, see [Hosting status](#hosting-status).
+
 Earlier pass (2026-11-26):
 
 | Platform | Build | Smoke test |
@@ -72,29 +90,27 @@ Earlier pass (2026-11-26):
 
 ## Owner checklist
 
-This is **not done**; every step needs you.
+Status at `v0.1.0` (2026-11-27). Steps 1–5 are done; the rest need you.
 
-1. Review the branch: `git log --oneline main..rust-rig-agent`, then `scripts/fetch-python-wasm.sh && scripts/check.sh`.
-2. Create keys: Anthropic (required), Tavily or Brave (strongly recommended), OpenAI or Groq (audio), Gemini (video).
-3. Run locally first (see [13-benchmark-results](13-benchmark-results.md) for the staged protocol):
-   ```bash
-   cp .env.example .env   # fill in the keys and the per-call cost estimates
-   cargo run -- doctor
-   cargo run -- smoke --capability all --max-cost-usd 0.25    # stages B-E, synthetic inputs
-   cargo run -- evaluate --task-id <A> --task-id <B> --task-id <C> --label smoke-3
-   cargo run -- results --run-id <RUN_ID>
-   cargo run -- evaluate --all --label full
-   cargo run -- submit --run-id <RUN_ID>                    # dry run: prints the candidate digest
+1. ✅ Review and verify: `scripts/check.sh --docker`, exit 0.
+2. ✅ Credentials, locally only, in the git-ignored `.env`: a gateway credential (`AGENT_API_KEY`) and `TAVILY_API_KEY`. None are stored on the Space.
+3. ✅ Live smoke checks and the baseline run ([13](13-benchmark-results.md)).
+4. ✅ Integrate and publish: `main` fast-forwarded to the evaluated commit, tag `v0.1.0`, Space renamed to `gaia-agent`, pushed over SSH (`git@hf.co:spaces/victornitu/gaia-agent`).
+5. ✅ Point `AGENT_CODE_URL` at the evaluated commit, in the local `.env`:
+   ```dotenv
+   AGENT_CODE_URL=https://huggingface.co/spaces/victornitu/gaia-agent/tree/4b7651b46e776668d3d53dbb76150e14edaf7b69
    ```
-4. Space settings → **Secrets**: `ANTHROPIC_API_KEY`, `TAVILY_API_KEY`, and optionally `OPENAI_API_KEY`/`GROQ_API_KEY` and `GEMINI_API_KEY`. **Variables**: `SEARCH_COST_USD_PER_CALL` (and the other per-call estimates for enabled services; without them the default `refuse` policy blocks runs), optionally `AGENT_MODEL`, `MAX_COST_USD_PER_RUN`, `MAX_COST_USD_PER_TASK`.
-5. Deploy (pushing to the Space rebuilds it):
+   Then run the dry run, which prints the candidate digest and the next attempt number:
    ```bash
-   git checkout main && git merge --ff-only rust-rig-agent
-   git push origin main
+   ./target/release/gaia-agent submit --run-id 20261127T162418Z-b606bf --dry-run
    ```
-6. Open `https://victornitu-final-assignment-template.hf.space`, sign in, and check that the dashboard shows all ✓.
-7. Set `AGENT_CODE_URL=https://huggingface.co/spaces/victornitu/Final_Assignment_Template/tree/<commit>` to the commit that produced the run (the dry run prints it and warns otherwise), so the link shows exactly the evaluated code. Then submit one reviewed run: from the web Submission page (it shows the candidate digest your approval binds to), or `cargo run -- submit --run-id <RUN_ID> --confirm --candidate <DIGEST>` with the digest printed by the dry run. Record the server's response verbatim in [13-benchmark-results](13-benchmark-results.md).
-8. Keep the Space public, as the course requires.
+6. ⏳ Submit exactly the reviewed candidate (you type your username to confirm):
+   ```bash
+   ./target/release/gaia-agent submit --run-id 20261127T162418Z-b606bf --confirm --candidate <DIGEST> --attempt <N>
+   ```
+   Record the server's response verbatim in [13-benchmark-results](13-benchmark-results.md).
+7. ⏳ Keep the Space public, as the course requires. Its runtime state (`CONFIG_ERROR`) does not affect the code link.
+8. ⏳ Delete `rust-rig-agent` only after the score is recorded, and only if you decide to.
 
 ## Inference gateways and containers
 

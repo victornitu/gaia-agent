@@ -181,3 +181,34 @@ A focused corrective pass after the independent review of the gateway work (acce
 
 - A redirect test started failing intermittently under parallel load, with an "unauthorised" server recording a request. Before changing any assertion, the stray request was printed: it carried an `Authorization` header (a followed redirect would not) and the smoke-check prompt. One of my new tests had written `let (_, app) = smoke_app(..)`, which drops the mock server at once; wiremock handed its port to the redirect test, and the smoke requests landed there. Fixed by keeping the server alive. Two older tests that freed an ephemeral port to simulate an unreachable server had the same latent race and now use port 9.
 - A first Linux container run failed with `ld terminated with signal 9`: the linker ran out of memory at `-j 4`. The documented `-j 2` was used.
+
+## 2026-11-27 — First live evaluation and the v0.1.0 release
+
+**Goal:** run the agent live for the first time, then consolidate the repository for the first official submission, without another development cycle.
+
+### What ran live (operator's machine, a standard API-compatible gateway, one model)
+
+- `smoke --strict` over Chat Completions, Responses and Anthropic Messages passed: completion, typed tool calls with complete round trips, and vision. That was nine checks, 15 model requests and $0.118 estimated. Two earlier attempts failed before reaching the gateway (a connection error) and were charged their reservation, as designed.
+- Search, page retrieval and historical Wikipedia passed.
+- A three-question controlled run, then a one-question attachment check, then the 20-question baseline `20261127T162418Z-b606bf`. The baseline answered 15 questions (one through the forced-answer reserve), failed 5 on missing attachments, and spent $1.85 estimated (49% of it on search).
+
+### What the live runs taught
+
+- **Upstream inputs fail too.** The official attachment endpoint returned HTTP 404 for all five attachment questions. The agent failed those tasks before spending anything and did not look for the files elsewhere. Today that failure looks the same as an agent failure (`failed` plus text); F1 and F2 in [16](16-limitations-and-roadmap.md#follow-up-improvements-recorded-at-the-v010-release-not-started) record the fix.
+- **The governor decided, not the model.** One task's next research request would have taken its committed spend from $0.357 to about $0.514, over the $0.50 ceiling. The ledger refused it before sending. The reserved forced-answer request then answered, at $0.391 in total. This is the deterministic-system-around-a-probabilistic-model idea working on a real task, with numbers in the trace.
+- **Durable history worked across a re-entry.** In the three-question run, a failed task was attempted again later, with the same source, and recorded as attempt 2 beside attempt 1.
+- **Input dominates cost.** 426,627 input tokens against 9,877 output tokens: retrieved pages, not answers, are what costs money (F6, F7).
+
+### Release consolidation
+
+- Annotated tag `v0.1.0` on the evaluated commit `4b7651b`. `main` fast-forwarded to it: no merge commit, nothing rewritten, `rust-rig-agent` kept.
+- The Space was renamed by the owner from `Final_Assignment_Template` to `gaia-agent`, and the old URLs redirect. `main` and the tag were pushed over SSH, then this documentation commit was added on top. The tag still marks the evaluated code. The build inputs on `main` are unchanged, so `Cargo.toml`'s `repository` field and the User-Agent in `src/net.rs` keep the old (redirecting) URL on purpose.
+- Release verification: `scripts/check.sh --docker` exited 0 (266 tests). No paid request was made in that pass.
+- The evidence audit recomputed every published figure from the local records. Four clarifications are listed in [13](13-benchmark-results.md#evidence-audit-release-pass-2026-11-27).
+- Documentation examples now use a synthetic gateway alias (`example-gw/claude-sonnet-5-5`) instead of the real deployment id.
+
+### Things that went wrong
+
+- **Hosting.** The Space had inherited ZeroGPU hardware from the course template. ZeroGPU is Gradio-only, and moving to CPU Basic needed a PRO subscription. The owner paused the Space and kept it as the public code link. Once `main` was pushed, Hugging Face moved it from `PAUSED` to `CONFIG_ERROR` ("ZeroGPU is only available on Gradio SDK"), so the platform now states the restriction itself. The source stays public and nothing runs. Hosted runtime verification is blocked by the platform, not by the application ([12](12-deployment.md#hosting-status)).
+- **Push authentication.** The first push after the rename failed because the SSH agent held no key that Hugging Face recognised. Nothing reached the remote; the push was repeated once the owner loaded the key.
+- **Exit codes in pipelines.** A `git push … | tail` hid the failure, and the next command in the chain ran. The lesson from the second review applies to release scripts too: capture the exit status, never the last stage of a pipe.

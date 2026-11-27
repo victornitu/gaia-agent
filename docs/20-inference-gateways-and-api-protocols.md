@@ -8,7 +8,9 @@ Status labels used throughout:
 
 - **Implemented**: the code exists in this repository.
 - **Mock-tested**: covered by `tests/gateway.rs` against local mock servers (synthetic credentials, no real model).
-- **Live-verified**: observed against a real deployment. At the time of writing, the operator manually verified *basic completion* through all three protocols on their LiteLLM gateway. Tool calling, multi-turn tool results, vision, caching and reasoning parameters have **not** been live-verified through the gateway. The smoke commands in section D do that.
+- **Live-verified**: observed against a real deployment. On 2026-11-27 (`v0.1.0`), the application itself ran `smoke --strict` through a standard API-compatible gateway, with one model, over all three protocols. The checks were completion, typed tool calling with a complete tool-result round trip, and vision: nine passed checks, 15 model requests, an estimated $0.118 in total ([13](13-benchmark-results.md#live-capability-verification-2026-11-27)). A full 20-question baseline then ran over Chat Completions. **Not** live-verified: prompt caching and reasoning parameters, and full benchmark runs over Responses or Anthropic Messages.
+
+All gateway examples in this chapter are synthetic or generic (`example-gw/...` aliases, the common local default `127.0.0.1:4000`). The operator's real gateway configuration is private and is not documented here.
 
 ---
 
@@ -33,7 +35,7 @@ flowchart LR
 An inference gateway is an HTTP server that **exposes one or more standard inference APIs** and **forwards each request to an upstream model**, translating between formats where necessary. Clients see a stable URL, a stable credential and stable model aliases, and the gateway hides where the model actually runs. Typical responsibilities:
 
 - **Protocol translation**: accept an OpenAI Chat Completions request and send the upstream provider whatever format it needs, then translate the reply back.
-- **Routing and aliases**: map a client-facing model name (`global.anthropic.claude-sonnet-5-5`) to a concrete upstream deployment, possibly with load balancing or regional routing.
+- **Routing and aliases**: map a client-facing model name (`example-gw/claude-sonnet-5-5`) to a concrete upstream deployment, possibly with load balancing or regional routing.
 - **Authentication**: issue the client a gateway credential, and hold the upstream providers' credentials itself.
 - **Accounting**: count tokens, attribute spend to keys or teams, enforce quotas.
 - **Policy**: rate limits, logging, content filters, model allow-lists.
@@ -47,7 +49,7 @@ An inference gateway is an HTTP server that **exposes one or more standard infer
 | **Underlying model** | The trained model that produces tokens | Claude Sonnet 5.5 | `AGENT_MODEL` (canonical identity) |
 | **API protocol** | The request and response format on the wire | OpenAI Chat Completions | `AGENT_PROTOCOL` |
 | **API provider / gateway** | The server that accepts the request | a LiteLLM proxy on `127.0.0.1:4000` | `AGENT_BASE_URL` |
-| **Deployed model identifier** | The name *that server* uses for the model | `global.anthropic.claude-sonnet-5-5` | `AGENT_REMOTE_MODEL_ID` |
+| **Deployed model identifier** | The name *that server* uses for the model | `example-gw/claude-sonnet-5-5` | `AGENT_REMOTE_MODEL_ID` |
 
 All four vary independently. Claude Sonnet reached through an OpenAI-format gateway is still Claude Sonnet. Its capabilities, limits and (arguably) its prices are Claude Sonnet's. Only the transport differs. That is why the application keeps **identity and metadata** (catalog reference plus operator overrides) separate from **transport** (protocol, endpoint, remote id, credential). See [ADR-0016](adr/0016-model-identity-and-transport.md).
 
@@ -125,7 +127,7 @@ Catalog::builtin().connect_with("anthropic/claude-sonnet-5-5",
     ConnectOptions::new().api_key(vendor_key))
 ```
 
-The catalog row picks the family and dialect. `ConnectOptions` can override the **family** (`.format(Format::Anthropic)`) and the **base URL** (`.base_url(..)`), which the tests use through `ModelHandle::connect_at`. **Verified limitation:** `ConnectOptions` cannot choose between Chat Completions and Responses (the OpenAI *route*), and the model id it sends is always the catalog reference's. It therefore cannot express "Claude Sonnet, via Chat Completions, as `global.anthropic.claude-sonnet-5-5`" without inventing a fictitious `openai/...` reference. We do not do that.
+The catalog row picks the family and dialect. `ConnectOptions` can override the **family** (`.format(Format::Anthropic)`) and the **base URL** (`.base_url(..)`), which the tests use through `ModelHandle::connect_at`. **Verified limitation:** `ConnectOptions` cannot choose between Chat Completions and Responses (the OpenAI *route*), and the model id it sends is always the catalog reference's. It therefore cannot express "Claude Sonnet, via Chat Completions, as `example-gw/claude-sonnet-5-5`" without inventing a fictitious `openai/...` reference. We do not do that.
 
 **Endpoint mode** (`AGENT_PROTOCOL` set), `src/agent/model.rs::connect_endpoint`:
 
@@ -459,7 +461,7 @@ The list is an **advertisement**, not proof that a model calls tools or reads im
 
 ### 5. Choose the remote id
 
-Copy an id exactly, for example `global.anthropic.claude-sonnet-5-5`. It is sent verbatim.
+Copy an id exactly, for example `example-gw/claude-sonnet-5-5`. It is sent verbatim.
 
 ### 6–8. Test each protocol by hand (each costs a few tokens)
 
@@ -467,19 +469,19 @@ Copy an id exactly, for example `global.anthropic.claude-sonnet-5-5`. It is sent
 # Chat Completions
 curl -sS http://127.0.0.1:4000/v1/chat/completions \
   -H "Authorization: Bearer $AGENT_API_KEY" -H 'Content-Type: application/json' \
-  -d '{"model":"global.anthropic.claude-sonnet-5-5","max_tokens":20,
+  -d '{"model":"example-gw/claude-sonnet-5-5","max_tokens":20,
        "messages":[{"role":"user","content":"Reply with the word ready."}]}' | jq '.choices[0].message.content, .usage'
 
 # Responses
 curl -sS http://127.0.0.1:4000/v1/responses \
   -H "Authorization: Bearer $AGENT_API_KEY" -H 'Content-Type: application/json' \
-  -d '{"model":"global.anthropic.claude-sonnet-5-5","max_output_tokens":20,
+  -d '{"model":"example-gw/claude-sonnet-5-5","max_output_tokens":20,
        "input":"Reply with the word ready."}' | jq '.output, .usage'
 
 # Anthropic Messages (the agent sends x-api-key by default; try both if unsure)
 curl -sS http://127.0.0.1:4000/v1/messages \
   -H "x-api-key: $AGENT_API_KEY" -H 'anthropic-version: 2023-06-01' -H 'Content-Type: application/json' \
-  -d '{"model":"global.anthropic.claude-sonnet-5-5","max_tokens":20,
+  -d '{"model":"example-gw/claude-sonnet-5-5","max_tokens":20,
        "messages":[{"role":"user","content":"Reply with the word ready."}]}' | jq '.content, .usage'
 ```
 
@@ -569,7 +571,7 @@ TRANSCRIPTION_PROVIDER=none      # otherwise OPENAI_API_KEY also enables Whisper
 AGENT_MODEL=anthropic/claude-sonnet-5-5
 AGENT_PROTOCOL=openai-chat
 AGENT_BASE_URL=http://127.0.0.1:4000
-AGENT_REMOTE_MODEL_ID=global.anthropic.claude-sonnet-5-5
+AGENT_REMOTE_MODEL_ID=example-gw/claude-sonnet-5-5
 # AGENT_API_KEY comes from the shell: export AGENT_API_KEY="$GATEWAY_TOKEN"
 
 AGENT_PROMPT_CACHE=off
