@@ -27,7 +27,7 @@ use rig::agent::{
 };
 use rig::completion::Usage;
 use rig::effect::EffectKind;
-use rig::message::{AssistantContent, Message};
+use rig::message::{AssistantContent, Message, ToolResultContent, UserContent};
 use serde::{Deserialize, Serialize};
 
 use super::answer::{Extraction, extract};
@@ -46,6 +46,103 @@ const PREAMBLE_AND_TOOLS_TOKENS: u64 = 4_000;
 /// Cap on characters counted for a projection (base64 images would
 /// otherwise dominate an estimate meant for text).
 const MAX_PROJECTED_CHARS: usize = 400_000;
+
+/// Tokens counted for one image in a projection, instead of the length of
+/// its base64 encoding (which says little about how a provider bills it).
+/// Anthropic documents about 1,600 tokens for a 1.15-megapixel image;
+/// other providers differ, so this is an estimate.
+const IMAGE_ALLOWANCE_TOKENS: u64 = 1_600;
+
+/// What one model request may contain, from the effective model profile.
+/// Enforced on every request, whichever path produced its content.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RequestLimits {
+    /// Image content may be sent. `false` for unsupported and unknown.
+    pub images: bool,
+    /// The model's maximum input tokens per request, when known.
+    pub max_input_tokens: Option<u64>,
+    /// The model's combined input + output capacity, when known.
+    pub context_window: Option<u64>,
+}
+
+impl RequestLimits {
+    /// Why a request of `input` estimated input tokens asking for up to
+    /// `output` output tokens does not fit the model, if it does not.
+    pub fn refusal(&self, input: u64, output: u64) -> Option<String> {
+        if let Some(max) = self.max_input_tokens
+            && input > max
+        {
+            return Some(format!(
+                "model input capacity: the request is estimated at ~{input} input tokens, over \
+                 the model's {max}; it was not sent"
+            ));
+        }
+        if let Some(window) = self.context_window
+            && input + output > window
+        {
+            return Some(format!(
+                "model context window: ~{input} estimated input tokens plus {output} requested \
+                 output tokens exceed the model's {window}; it was not sent"
+            ));
+        }
+        None
+    }
+}
+
+/// Image parts in `message`, and the characters their encodings take.
+fn images_in(message: &Message) -> (usize, usize) {
+    let size =
+        |image: &rig::message::Image| serde_json::to_string(image).map_or(0, |json| json.len());
+    let mut found = (0, 0);
+    let mut add = |image: &rig::message::Image| {
+        found.0 += 1;
+        found.1 += size(image);
+    };
+    match message {
+        Message::User { content } => {
+            for part in content {
+                match part {
+                    UserContent::Image(image) => add(image),
+                    UserContent::ToolResult(result) => {
+                        for item in &result.content {
+                            if let ToolResultContent::Image(image) = item {
+                                add(image);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Message::Assistant(assistant) => {
+            for part in &assistant.content {
+                if let AssistantContent::Image(image) = part {
+                    add(image);
+                }
+            }
+        }
+        Message::System { .. } => {}
+    }
+    found
+}
+
+/// The projected size of a conversation in characters (images at their
+/// allowance, not their encoding) and whether it holds any image.
+fn conversation_size<'a>(messages: impl Iterator<Item = &'a Message>) -> (usize, bool) {
+    let mut chars = 0usize;
+    let mut images = 0usize;
+    for message in messages {
+        let json = serde_json::to_string(message).map_or(0, |json| json.len());
+        let (count, encoded) = images_in(message);
+        images += count;
+        chars += json.saturating_sub(encoded);
+    }
+    let allowance = images * usize::try_from(IMAGE_ALLOWANCE_TOKENS * 4).unwrap_or(usize::MAX);
+    (
+        chars.saturating_add(allowance).min(MAX_PROJECTED_CHARS),
+        images > 0,
+    )
+}
 
 /// One observable step of a task. Visible model text is recorded; private
 /// reasoning is not requested or reconstructed.
@@ -221,6 +318,7 @@ pub struct Governor {
     state: Arc<Mutex<TaskState>>,
     started: Instant,
     redactor: Redactor,
+    request: RequestLimits,
 }
 
 impl Governor {
@@ -239,7 +337,16 @@ impl Governor {
             state: Arc::default(),
             started: Instant::now(),
             redactor,
+            request: RequestLimits::default(),
         }
+    }
+
+    /// The per-request limits of the configured model (images, input and
+    /// context capacity). Without them, images are refused and capacity is
+    /// not checked.
+    pub fn with_request_limits(mut self, request: RequestLimits) -> Self {
+        self.request = request;
+        self
     }
 
     pub fn state(&self) -> Arc<Mutex<TaskState>> {
@@ -329,8 +436,7 @@ impl Governor {
             let snapshot_chars = state
                 .snapshot
                 .as_ref()
-                .and_then(|snapshot| serde_json::to_string(snapshot).ok())
-                .map_or(0, |json| json.len().min(MAX_PROJECTED_CHARS));
+                .map_or(0, |snapshot| conversation_size(snapshot.iter()).0);
             let input = Self::next_input(state, snapshot_chars);
             let used = total_tokens(&state.usage);
             if used + input + FALLBACK_OUTPUT_TOKENS > self.limits.max_tokens_per_task {
@@ -339,6 +445,9 @@ impl Governor {
                     input + FALLBACK_OUTPUT_TOKENS,
                     self.limits.max_tokens_per_task
                 ));
+            }
+            if let Some(reason) = self.request.refusal(input, FALLBACK_OUTPUT_TOKENS) {
+                return Err(format!("a forced answer does not fit: {reason}"));
             }
             if state.stopped_by_unknown_usage {
                 return Err(
@@ -389,6 +498,11 @@ impl Governor {
         } else {
             self.max_output_tokens
         };
+        // Per request, the model's own capacity: distinct from the task's
+        // cumulative token budget below.
+        if let Some(reason) = self.request.refusal(next_input, next_output) {
+            return Err(reason);
+        }
         // The forced answer after this request re-sends everything.
         let reserve = (!fallback).then_some((next_input + next_output, FALLBACK_OUTPUT_TOKENS));
         let (reserve_input, reserve_output) = reserve.unwrap_or((0, 0));
@@ -463,35 +577,47 @@ impl AgentHook for Governor {
     ) -> CompletionCallAction {
         // The whole conversation of a first request (a fresh attempt has a
         // short one; the forced answer after a timeout has a long one).
-        let conversation_chars = event
-            .history
-            .iter()
-            .map(|message| message.as_ref())
-            .chain(std::iter::once(event.prompt))
-            .map(|message| serde_json::to_string(message).map_or(0, |json| json.len()))
-            .sum::<usize>()
-            .min(MAX_PROJECTED_CHARS);
+        let (conversation_chars, has_images) = conversation_size(
+            event
+                .history
+                .iter()
+                .map(|message| message.as_ref())
+                .chain(std::iter::once(event.prompt)),
+        );
         let at_ms = self.at_ms();
-        let decision = self.with_state(|state| match self.admit(state, conversation_chars) {
-            Ok(reservation) => {
-                state.model_requests += 1;
-                state.in_flight = Some(reservation);
-                let mut snapshot: Vec<Message> = event
-                    .history
-                    .iter()
-                    .map(|message| (**message).clone())
-                    .collect();
-                snapshot.push(event.prompt.clone());
-                state.snapshot = Some(snapshot);
-                Ok(())
-            }
-            Err(reason) => {
-                state.stopped = Some(reason.clone());
-                state.events.push(TraceEvent::BudgetStop {
-                    at_ms,
-                    reason: reason.clone(),
-                });
-                Err(reason)
+        // The capability boundary: whichever path produced it (the task
+        // message, a tool result, a replayed history), image content never
+        // reaches a model not known to read images (GW-P2-01).
+        let capability = (has_images && !self.request.images).then(|| {
+            "capability: the request contains image content, but the configured model is not \
+             known to accept images (AGENT_MODEL_SUPPORTS_IMAGES); it was not sent"
+                .to_owned()
+        });
+        let decision = self.with_state(|state| {
+            match capability
+                .clone()
+                .map_or_else(|| self.admit(state, conversation_chars), Err)
+            {
+                Ok(reservation) => {
+                    state.model_requests += 1;
+                    state.in_flight = Some(reservation);
+                    let mut snapshot: Vec<Message> = event
+                        .history
+                        .iter()
+                        .map(|message| (**message).clone())
+                        .collect();
+                    snapshot.push(event.prompt.clone());
+                    state.snapshot = Some(snapshot);
+                    Ok(())
+                }
+                Err(reason) => {
+                    state.stopped = Some(reason.clone());
+                    state.events.push(TraceEvent::BudgetStop {
+                        at_ms,
+                        reason: reason.clone(),
+                    });
+                    Err(reason)
+                }
             }
         });
         match decision {

@@ -413,6 +413,9 @@ pub struct ModelMetadataConfig {
     /// The model's advertised output capacity per response, in tokens. Not
     /// the per-request limit, which is `AGENT_MAX_OUTPUT_TOKENS`.
     pub max_output_tokens: Option<u64>,
+    /// The model's combined input + output capacity (context window), when
+    /// the provider defines one separately from the input limit.
+    pub context_window: Option<u64>,
     pub pricing: Option<OperatorPricing>,
     pub pricing_mode: PricingMode,
 }
@@ -542,6 +545,7 @@ pub fn metadata_from_env(env: &dyn Env) -> Result<ModelMetadataConfig, ConfigErr
         supports_images: parse_bool(env, "AGENT_MODEL_SUPPORTS_IMAGES")?,
         max_input_tokens: tokens("AGENT_MODEL_MAX_INPUT_TOKENS")?,
         max_output_tokens: tokens("AGENT_MODEL_MAX_OUTPUT_TOKENS")?,
+        context_window: tokens("AGENT_MODEL_CONTEXT_WINDOW_TOKENS")?,
         pricing,
         pricing_mode,
     })

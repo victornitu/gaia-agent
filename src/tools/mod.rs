@@ -161,6 +161,9 @@ pub struct TaskContext {
     pub ledger: Arc<crate::agent::budget::TaskLedger>,
     /// Every external source the tools read, for contamination review.
     pub sources: std::sync::Mutex<Vec<Source>>,
+    /// Whether tools may return image content: the configured model is known
+    /// to accept images. `false` (the default) for unsupported and unknown.
+    pub images: bool,
 }
 
 /// One external source consulted by a tool.
@@ -185,7 +188,14 @@ impl TaskContext {
             deadline,
             ledger,
             sources: std::sync::Mutex::default(),
+            images: false,
         }
+    }
+
+    /// The same context with image output allowed or not.
+    pub fn with_images(mut self, allowed: bool) -> Self {
+        self.images = allowed;
+        self
     }
 
     pub fn record_source(&self, tool: &str, reference: impl Into<String>) {

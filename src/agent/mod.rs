@@ -240,7 +240,8 @@ impl GaiaAgent {
             self.model_config.max_output_tokens,
             self.redactor.clone(),
             ledger.clone(),
-        );
+        )
+        .with_request_limits(self.model.request_limits());
         let research_deadline = control
             .deadline
             .checked_sub(fallback_time_reserve(limits.task_timeout))
@@ -306,12 +307,15 @@ impl GaiaAgent {
             size_bytes: loaded.bytes.len(),
             sha256: loaded.sha256.clone(),
         });
-        let task = Arc::new(TaskContext::new(
-            &question.question,
-            loaded,
-            ledger.clone(),
-            Some(control.deadline),
-        ));
+        let task = Arc::new(
+            TaskContext::new(
+                &question.question,
+                loaded,
+                ledger.clone(),
+                Some(control.deadline),
+            )
+            .with_images(self.model.accepts_images()),
+        );
 
         let mut attempts = 0;
         let outcome = loop {

@@ -285,9 +285,17 @@ fn model_section(app: &App) -> bool {
             note(
                 "model limits",
                 format!(
-                    "input {}; output {}",
+                    "input {}; output {}; context window {}{}",
                     limit(profile.max_input_tokens),
-                    limit(profile.max_output_tokens)
+                    limit(profile.max_output_tokens),
+                    limit(profile.context_window),
+                    if profile.max_input_tokens.value.is_none()
+                        && profile.context_window.value.is_none()
+                    {
+                        " (request size cannot be checked before sending)"
+                    } else {
+                        " (checked before each request, estimated)"
+                    }
                 ),
             );
             match handle.describe_pricing() {

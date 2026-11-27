@@ -103,6 +103,7 @@ pub fn inference_identity(agent: &GaiaAgent) -> Option<serde_json::Value> {
         "limits": {
             "max_input_tokens": profile.max_input_tokens,
             "max_output_tokens": profile.max_output_tokens,
+            "context_window": profile.context_window,
         },
         "pricing_source": profile.pricing_source,
     }))

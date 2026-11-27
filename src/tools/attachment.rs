@@ -181,7 +181,7 @@ impl Tool for ReadAttachment {
             .as_ref()
             .ok_or_else(|| ToolError::NotFound("this task has no attachment".to_owned()))?;
         if attachment.kind == FileKind::Image {
-            return image_output(&attachment.bytes, &attachment.file_name);
+            return image_output(&self.task, &attachment.bytes, &attachment.file_name);
         }
         self.task.record_source(
             Self::NAME_STR,

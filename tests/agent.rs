@@ -507,3 +507,54 @@ async fn attachments_are_readable_by_the_model() {
     );
     assert_eq!(tool_calls(&result.trace)[0].0, "read_attachment");
 }
+
+/// GW-P2-01, second line of defence: even if a tool path were to produce
+/// an image for a model not known to read images (simulated here with a
+/// task context that wrongly allows images), the governor refuses the
+/// request that would carry it, so it never reaches the provider.
+#[tokio::test]
+async fn the_governor_refuses_requests_carrying_images_the_model_cannot_take() {
+    use gaia_agent::agent::budget::{CostModel, TaskLedger};
+    use gaia_agent::agent::governor::{Governor, RequestLimits};
+    use gaia_agent::tools::TaskContext;
+    use gaia_agent::tools::attachment::{LoadedAttachment, ReadAttachment};
+    use std::sync::Arc;
+
+    let model = MockCompletionModel::from_turns([
+        MockTurn::tool_call("c1", "read_attachment", json!({})),
+        MockTurn::text("FINAL ANSWER: red"),
+    ]);
+    let loaded = LoadedAttachment::prepare(Attachment {
+        file_name: "square.png".to_owned(),
+        content_type: Some("image/png".to_owned()),
+        bytes: bytes::Bytes::from(gaia_agent::smoke::red_square_png()),
+    });
+    let limits = limits();
+    let ledger = Arc::new(TaskLedger::new(CostModel::new(None, &limits), &limits));
+    let task =
+        Arc::new(TaskContext::new("q", Some(loaded), ledger.clone(), None).with_images(true));
+    let governor = Governor::new(limits.clone(), None, 1_024, Redactor::default(), ledger)
+        .with_request_limits(RequestLimits::default());
+    let agent = rig::AgentBuilder::new(model.clone())
+        .add_hook(governor.clone())
+        .tool(ReadAttachment {
+            task,
+            transcriber: None,
+            max_chars: 2_000,
+        })
+        .build();
+    let outcome = agent
+        .prompt("What colour is the square?")
+        .max_turns(4)
+        .await;
+    assert!(outcome.is_err(), "the run is stopped");
+    assert_eq!(
+        model.request_count(),
+        1,
+        "the image-bearing request was not sent"
+    );
+    let state = governor.state();
+    let state = state.lock().expect("state");
+    assert!(state.events.iter().any(|event| matches!(event,
+        TraceEvent::BudgetStop { reason, .. } if reason.starts_with("capability:"))));
+}

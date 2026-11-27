@@ -1204,3 +1204,325 @@ async fn direct_openai_catalog_mode_is_unchanged() {
         Some("Bearer sk-synthetic-openai-vendor-0000000000")
     );
 }
+
+// --------------------------------------- GW-P2-01: images on every path
+
+/// The base64 encoding of the PNG signature: present in a request body
+/// exactly when PNG bytes were sent, whatever the protocol's image shape.
+const PNG_BASE64: &str = "iVBORw0KGgo";
+
+fn with_usage(protocol: &str, mut reply: Value, input: u64, output: u64) -> Value {
+    match protocol {
+        "openai-chat" => {
+            reply["usage"] = json!({"prompt_tokens": input, "completion_tokens": output,
+                                    "total_tokens": input + output})
+        }
+        "openai-responses" => {
+            reply["usage"] = json!({"input_tokens": input, "output_tokens": output,
+                                    "total_tokens": input + output})
+        }
+        _ => reply["usage"] = json!({"input_tokens": input, "output_tokens": output}),
+    }
+    reply
+}
+
+fn final_text(protocol: &str, text: &str) -> Value {
+    match protocol {
+        "openai-chat" => chat_text(text),
+        "openai-responses" => responses_text(text),
+        _ => messages_text(text),
+    }
+}
+
+fn image_task() -> gaia_agent::gaia::Question {
+    let mut task = question("img", "What colour is the square in the attached image?");
+    task.file_name = "square.png".to_owned();
+    task
+}
+
+const PROTOCOLS: [&str; 3] = ["openai-chat", "openai-responses", "anthropic-messages"];
+
+#[tokio::test]
+async fn read_attachment_respects_the_image_capability() {
+    for protocol in PROTOCOLS {
+        for (images, expect_png) in [("false", false), ("true", true)] {
+            let server = gateway(
+                route_of(protocol),
+                vec![
+                    read_attachment_call(protocol),
+                    final_text(protocol, "FINAL ANSWER: red"),
+                ],
+            )
+            .await;
+            let config = Config::from(&gateway_env(
+                protocol,
+                &server.uri(),
+                &[("AGENT_MODEL_SUPPORTS_IMAGES", images)],
+            ))
+            .expect("config");
+            let result = agent_for(&config, limits())
+                .solve(&image_task(), Some(red_square()))
+                .await;
+            let requests = bodies(&server).await;
+            assert_eq!(requests.len(), 2, "{protocol}/{images}: {:?}", result.error);
+            let second = requests[1].1.to_string();
+            assert_eq!(
+                second.contains(PNG_BASE64),
+                expect_png,
+                "{protocol}/{images}: {second}"
+            );
+            if !expect_png {
+                assert!(!requests[0].1.to_string().contains(PNG_BASE64));
+                assert!(
+                    second.contains("image_included"),
+                    "{protocol}: structured note"
+                );
+                assert!(second.contains("has not been analysed"), "{protocol}");
+                assert!(second.contains("square.png"), "{protocol}: metadata kept");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn fetched_images_respect_the_image_capability() {
+    let images = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/square.png"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "image/png")
+                .set_body_bytes(gaia_agent::smoke::red_square_png()),
+        )
+        .mount(&images)
+        .await;
+    let url = format!("{}/square.png", images.uri());
+    for (supports, expect_png) in [("false", false), ("true", true)] {
+        let mut call = chat_tool_call();
+        call["choices"][0]["message"]["tool_calls"][0]["function"] = json!({
+            "name": "fetch_url", "arguments": json!({"url": url}).to_string()
+        });
+        let server = gateway(
+            "/v1/chat/completions",
+            vec![call, chat_text("FINAL ANSWER: red")],
+        )
+        .await;
+        let config = Config::from(&gateway_env(
+            "openai-chat",
+            &server.uri(),
+            &[("AGENT_MODEL_SUPPORTS_IMAGES", supports)],
+        ))
+        .expect("config");
+        agent_for(&config, limits())
+            .solve(&question("f", "What colour is the image at the URL?"), None)
+            .await;
+        let requests = bodies(&server).await;
+        assert_eq!(requests.len(), 2, "{supports}");
+        assert_eq!(
+            requests[1].1.to_string().contains(PNG_BASE64),
+            expect_png,
+            "{supports}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn unknown_vision_withholds_images_on_every_request() {
+    // A model outside the catalog: tools asserted, vision unknown. The
+    // task image, the read_attachment result and the forced answer all
+    // stay text.
+    let server = gateway(
+        "/v1/chat/completions",
+        vec![
+            read_attachment_call("openai-chat"),
+            chat_text("FINAL ANSWER: red"),
+        ],
+    )
+    .await;
+    let config = Config::from(&gateway_env(
+        "openai-chat",
+        &server.uri(),
+        &[
+            ("AGENT_MODEL", "selfhosted/text-model"),
+            ("AGENT_MODEL_SUPPORTS_TOOLS", "true"),
+        ],
+    ))
+    .expect("config");
+    let result = agent_for(
+        &config,
+        Limits {
+            // One research request, then the forced answer.
+            max_model_calls: 2,
+            ..limits()
+        },
+    )
+    .solve(&image_task(), Some(red_square()))
+    .await;
+    let requests = bodies(&server).await;
+    assert_eq!(requests.len(), 2, "{:?}", result.trace);
+    for (index, (_, body)) in requests.iter().enumerate() {
+        let body = body.to_string();
+        assert!(
+            !body.contains(PNG_BASE64),
+            "request {index} carried the image"
+        );
+    }
+    let first = requests[0].1.to_string();
+    assert!(
+        first.contains("not known to read images"),
+        "the prompt says it was withheld"
+    );
+    let forced = requests[1].1.to_string();
+    assert!(
+        forced.contains("image_included"),
+        "the forced answer replays the text note"
+    );
+    // Text attachments are unaffected.
+    let server = gateway(
+        "/v1/chat/completions",
+        vec![
+            read_attachment_call("openai-chat"),
+            chat_text("FINAL ANSWER: ok"),
+        ],
+    )
+    .await;
+    let config = Config::from(&gateway_env(
+        "openai-chat",
+        &server.uri(),
+        &[
+            ("AGENT_MODEL", "selfhosted/text-model"),
+            ("AGENT_MODEL_SUPPORTS_TOOLS", "true"),
+        ],
+    ))
+    .expect("config");
+    let mut task = question("t", "Read the notes.");
+    task.file_name = "notes.txt".to_owned();
+    agent_for(&config, limits())
+        .solve(&task, Some(confidential_attachment()))
+        .await;
+    let requests = bodies(&server).await;
+    assert!(requests[1].1.to_string().contains(RESULT_MARKER));
+}
+
+// ---------------------------------- GW-P3-01: model request capacity
+
+fn big_attachment() -> gaia_agent::gaia::Attachment {
+    gaia_agent::gaia::Attachment {
+        file_name: "big.txt".to_owned(),
+        content_type: Some("text/plain".to_owned()),
+        bytes: bytes::Bytes::from("lorem ipsum dolor sit amet ".repeat(2_000)),
+    }
+}
+
+/// A first request reported at 5,000 input tokens that reads a large text
+/// attachment: the next request is projected at about 5,050 plus the tool
+/// output (12,000 characters at most, ~3,000 tokens).
+async fn capacity_run(extra: &[(&str, &str)]) -> (usize, gaia_agent::agent::TaskResult) {
+    capacity_run_with(extra, limits()).await
+}
+
+async fn capacity_run_with(
+    extra: &[(&str, &str)],
+    limits: Limits,
+) -> (usize, gaia_agent::agent::TaskResult) {
+    let server = gateway(
+        "/v1/chat/completions",
+        vec![
+            with_usage(
+                "openai-chat",
+                read_attachment_call("openai-chat"),
+                5_000,
+                50,
+            ),
+            chat_text("FINAL ANSWER: ok"),
+        ],
+    )
+    .await;
+    let config = Config::from(&gateway_env("openai-chat", &server.uri(), extra)).expect("config");
+    let mut task = question("c", "Summarise the attachment in one word.");
+    task.file_name = "big.txt".to_owned();
+    let result = agent_for(&config, limits)
+        .solve(&task, Some(big_attachment()))
+        .await;
+    (bodies(&server).await.len(), result)
+}
+
+fn stops(result: &gaia_agent::agent::TaskResult) -> Vec<String> {
+    result
+        .trace
+        .iter()
+        .filter_map(|event| match event {
+            gaia_agent::agent::governor::TraceEvent::BudgetStop { reason, .. } => {
+                Some(reason.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn requests_within_the_model_capacity_are_sent() {
+    let (sent, result) = capacity_run(&[("AGENT_MODEL_MAX_INPUT_TOKENS", "98304")]).await;
+    assert_eq!(sent, 2);
+    assert_eq!(result.answer.as_deref(), Some("ok"));
+    assert!(stops(&result).is_empty());
+}
+
+#[tokio::test]
+async fn accumulated_tool_results_can_exceed_the_input_capacity() {
+    // The first request (~4,100 estimated) fits 7,000; the second does not,
+    // and neither does the forced answer, which re-sends everything.
+    let (sent, result) = capacity_run(&[("AGENT_MODEL_MAX_INPUT_TOKENS", "7000")]).await;
+    assert_eq!(sent, 1, "the oversized request never reached the provider");
+    assert!(!result.status.has_answer());
+    let stops = stops(&result);
+    assert!(stops[0].contains("model input capacity"), "{stops:?}");
+    assert!(
+        stops[1].starts_with("no forced answer") && stops[1].contains("input capacity"),
+        "{stops:?}"
+    );
+    // The evidence gathered so far is kept in the trace.
+    assert!(result.trace.iter().any(|event| matches!(event,
+        gaia_agent::agent::governor::TraceEvent::ToolResult { name, ok: true, .. } if name == "read_attachment")));
+}
+
+#[tokio::test]
+async fn the_context_window_counts_the_requested_output() {
+    // Input alone (~4,100) fits 4,500, but input plus the 1,024 requested
+    // output tokens does not fit a 4,500-token context window.
+    let (sent, _) = capacity_run(&[("AGENT_MODEL_MAX_INPUT_TOKENS", "4500")]).await;
+    assert!(
+        sent >= 1,
+        "an input limit of 4,500 admits the first request"
+    );
+    let (sent, result) = capacity_run(&[("AGENT_MODEL_CONTEXT_WINDOW_TOKENS", "4500")]).await;
+    assert_eq!(sent, 0);
+    assert!(
+        stops(&result)[0].contains("context window"),
+        "{:?}",
+        stops(&result)
+    );
+}
+
+#[tokio::test]
+async fn model_capacity_is_distinct_from_the_task_token_budget() {
+    // A generous task budget does not admit a request the model cannot take,
+    let (sent, result) = capacity_run(&[("AGENT_MODEL_MAX_INPUT_TOKENS", "3000")]).await;
+    assert_eq!(sent, 0);
+    assert!(stops(&result)[0].contains("model input capacity"));
+    // and a large model does not lift the task budget.
+    let (sent, result) = capacity_run_with(
+        &[("AGENT_MODEL_MAX_INPUT_TOKENS", "1000000")],
+        Limits {
+            max_tokens_per_task: 6_000,
+            ..limits()
+        },
+    )
+    .await;
+    assert_eq!(sent, 0);
+    assert!(
+        stops(&result)[0].contains("token budget"),
+        "{:?}",
+        stops(&result)
+    );
+}

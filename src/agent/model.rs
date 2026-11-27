@@ -131,8 +131,12 @@ impl<T: Copy> Fact<T> {
 pub struct ModelProfile {
     pub tools: Fact<bool>,
     pub images: Fact<bool>,
+    /// Maximum input tokens per request. Not derived from the context
+    /// window: providers define the two differently.
     pub max_input_tokens: Fact<u64>,
     pub max_output_tokens: Fact<u64>,
+    /// Combined input + output capacity per request.
+    pub context_window: Fact<u64>,
     #[serde(skip)]
     pub pricing: Option<Pricing>,
     pub pricing_source: PricingSource,
@@ -146,6 +150,7 @@ impl ModelProfile {
             images: Fact::resolve(None, None),
             max_input_tokens: Fact::resolve(None, None),
             max_output_tokens: Fact::resolve(None, None),
+            context_window: Fact::resolve(None, None),
             pricing: None,
             pricing_source: PricingSource::Unknown,
         }
@@ -183,12 +188,15 @@ impl ModelProfile {
             images: Fact::resolve(metadata.supports_images, spec.map(|spec| spec.input.image)),
             max_input_tokens: Fact::resolve(
                 metadata.max_input_tokens,
-                spec.and_then(|spec| spec.max_input_tokens.or(spec.context_window))
-                    .map(u64::from),
+                spec.and_then(|spec| spec.max_input_tokens).map(u64::from),
             ),
             max_output_tokens: Fact::resolve(
                 metadata.max_output_tokens,
                 spec.and_then(|spec| spec.max_output_tokens).map(u64::from),
+            ),
+            context_window: Fact::resolve(
+                metadata.context_window,
+                spec.and_then(|spec| spec.context_window).map(u64::from),
             ),
             pricing,
             pricing_source,
@@ -345,6 +353,15 @@ impl ModelHandle {
         }
         self.spec = Some(spec);
         self
+    }
+
+    /// What every request to this model may contain, for the governor.
+    pub fn request_limits(&self) -> crate::agent::governor::RequestLimits {
+        crate::agent::governor::RequestLimits {
+            images: self.accepts_images(),
+            max_input_tokens: self.profile.max_input_tokens.value,
+            context_window: self.profile.context_window.value,
+        }
     }
 
     /// Whether images are sent to the model. Unknown means no: an image

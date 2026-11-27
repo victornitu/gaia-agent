@@ -171,7 +171,7 @@ impl Tool for FetchUrl {
                     &fetched.body,
                 );
                 if kind == FileKind::Image {
-                    return image_output(&fetched.body, fetched.final_url.as_str());
+                    return image_output(&self.pages, &fetched.body, fetched.final_url.as_str());
                 }
                 let content_type = fetched
                     .content_type
@@ -264,10 +264,32 @@ fn html_title(body: &[u8]) -> Option<String> {
     (!title.is_empty()).then_some(title)
 }
 
-/// A multimodal tool result: the model sees the image itself.
-pub fn image_output(bytes: &[u8], source: &str) -> Result<ToolOutput, ToolError> {
+/// A multimodal tool result: the model sees the image itself, when the
+/// configured model is known to accept images. This is the only place tool
+/// output becomes image content, so the capability is enforced here for every
+/// tool (`fetch_url`, `read_attachment`); the governor refuses any request
+/// that still carries an image as a second line (review finding GW-P2-01).
+/// Otherwise the result says truthfully that the image was not shown, with
+/// its metadata, and never describes its content.
+pub fn image_output(
+    task: &TaskContext,
+    bytes: &[u8],
+    source: &str,
+) -> Result<ToolOutput, ToolError> {
     use base64::Engine as _;
     use rig::message::{DocumentSourceKind, Image, ImageMediaType, ToolResultContent};
+    if !task.images {
+        return Ok(ToolOutput::json(serde_json::json!({
+            "source": source,
+            "kind": "image",
+            "media_type": attachments::image_media_type(bytes),
+            "size_bytes": bytes.len(),
+            "image_included": false,
+            "note": "This is an image, but the configured model does not support image input, so its \
+                     content was not sent and has not been analysed. Do not guess what it shows; if the \
+                     question depends on it, say so in your answer.",
+        })));
+    }
     let media_type = match attachments::image_media_type(bytes) {
         Some("image/png") => ImageMediaType::PNG,
         Some("image/jpeg") => ImageMediaType::JPEG,
