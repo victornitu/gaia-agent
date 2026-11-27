@@ -187,7 +187,14 @@ fn note(label: &str, detail: impl std::fmt::Display) {
 
 async fn doctor(app: &App) -> anyhow::Result<()> {
     let config = &app.config;
-    println!("gaia-agent {} (Rig 0.47.1)\n", env!("CARGO_PKG_VERSION"));
+    println!("gaia-agent {} (Rig 0.47.1)", env!("CARGO_PKG_VERSION"));
+    println!(
+        "build: sources {} (commit {}, dirty: {}), {}\n",
+        crate::eval::experiment::SOURCE_SHA256,
+        env!("GAIA_SOURCE_COMMIT"),
+        env!("GAIA_SOURCE_DIRTY"),
+        env!("GAIA_RUSTC_VERSION")
+    );
     let mut ready = true;
 
     let key_env = config.model_key_env();
