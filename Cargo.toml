@@ -56,10 +56,10 @@ html2text = "0.17"
 infer = "0.22"
 csv = "1"
 
-# Deterministic computation.
-evalexpr = "14"
+# Deterministic computation. The calculator's expression parser is our own
+# (src/tools/calculator.rs); chess rules come from cozy-chess (MIT).
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
-shakmaty = "0.30"
+cozy-chess = "=0.3.4"
 
 # Sandboxed Python (CPython compiled to WASI, executed by wasmtime).
 wasmtime = { version = "51", default-features = false, features = ["cranelift", "runtime", "parallel-compilation", "std"] }

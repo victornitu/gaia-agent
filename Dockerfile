@@ -46,6 +46,9 @@ RUN apt-get update \
 # Hugging Face runs Docker Spaces as UID 1000.
 RUN useradd --create-home --uid 1000 user
 COPY --from=builder /build/target/release/gaia-agent /usr/local/bin/gaia-agent
+# Licence and third-party notices travel with the binary and the Python
+# interpreter they cover.
+COPY LICENSE THIRD-PARTY-NOTICES.txt /usr/share/doc/gaia-agent/
 # ADD from a URL creates a root-only (0600) file; make it world-readable.
 # Create the directory first: --chmod would also apply to a parent that
 # COPY creates, leaving it unsearchable.

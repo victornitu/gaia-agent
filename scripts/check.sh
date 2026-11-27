@@ -44,6 +44,7 @@ gate "lint" cargo clippy --all-targets --all-features --locked -- -D warnings
 gate "tests" cargo test --all-features --locked
 gate "advisories" cargo audit
 gate "dependency policy" cargo deny check
+gate "third-party notices" python3 scripts/third-party-notices.py --check
 if ! $quick; then
     gate "release build" cargo build --release --locked
     gate "examples build" cargo build --examples --locked

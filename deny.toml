@@ -34,14 +34,11 @@ allow = [
     "Unlicense",
     "CDLA-Permissive-2.0",
 ]
-# Copyleft dependencies are listed one by one, so a new one fails the check.
-# They are NOT compatible with distributing the binary under this crate's
-# declared Apache-2.0 licence alone: see finding S-06 for the owner decision
-# (relicense the project under AGPL-3.0-or-later, or replace both crates).
-exceptions = [
-    { crate = "evalexpr", allow = ["AGPL-3.0-only"] },
-    { crate = "shakmaty", allow = ["GPL-3.0-or-later"] },
-]
+# No exceptions: the copyleft calculator and chess dependencies (evalexpr,
+# AGPL-3.0-only; shakmaty, GPL-3.0-or-later) were replaced in the second
+# review pass (finding R2-S06), so the whole graph is permissively licensed.
+# A new copyleft dependency fails this check.
+exceptions = []
 
 [bans]
 multiple-versions = "warn"
