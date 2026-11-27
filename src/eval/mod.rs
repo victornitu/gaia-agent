@@ -67,18 +67,24 @@ pub fn summarize(total_questions: usize, results: &[TaskResult]) -> RunSummary {
             TaskStatus::Answered => summary.answered += 1,
             TaskStatus::AnsweredAfterLimit => summary.answered_after_limit += 1,
             TaskStatus::NoAnswer => summary.no_answer += 1,
-            TaskStatus::Failed => summary.failed += 1,
+            TaskStatus::Failed | TaskStatus::Interrupted => summary.failed += 1,
             TaskStatus::Cancelled => summary.cancelled += 1,
         }
         summary.input_tokens += result.input_tokens;
         summary.output_tokens += result.output_tokens;
         summary.requests_without_usage += result.accounting.requests_without_usage;
-        match result.estimated_cost_usd {
-            Some(cost) => summary.estimated_cost_usd += cost,
-            None if result.input_tokens > 0 => summary.cost_complete = false,
-            None => {}
+        // Known spend plus the conservative charge for unreported usage:
+        // the same figure the run ledger uses.
+        summary.estimated_cost_usd += result
+            .estimated_cost_usd
+            .unwrap_or_else(|| result.accounting.known_cost_usd())
+            + result.accounting.unreported_cost_usd;
+        if result.estimated_cost_usd.is_none() && result.input_tokens > 0 {
+            summary.cost_complete = false;
         }
-        if result.accounting.model_requests > 0 && !result.accounting.complete {
+        if (result.accounting.model_requests > 0 || result.status == TaskStatus::Interrupted)
+            && !result.accounting.complete
+        {
             summary.cost_complete = false;
         }
         summary.total_duration_ms += result.duration_ms;

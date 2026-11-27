@@ -12,7 +12,7 @@ use tokio::sync::OnceCell;
 use super::text::{CachedPage, PageView};
 use super::web::image_output;
 use super::{TaskContext, ToolError, schema};
-use crate::agent::budget::{Service, ServiceMeter};
+use crate::agent::budget::{Service, TaskLedger};
 use crate::attachments::{self, FileKind};
 use crate::gaia::Attachment;
 use crate::services::Transcriber;
@@ -68,14 +68,14 @@ impl LoadedAttachment {
     pub async fn text(
         &self,
         transcriber: Option<&Transcriber>,
-        meter: &ServiceMeter,
+        ledger: &TaskLedger,
     ) -> Result<Arc<CachedPage>, ToolError> {
         let result = self
             .text
             .get_or_init(|| async {
                 let text = match self.kind {
                     FileKind::Audio => match transcriber {
-                        Some(transcriber) => match meter.acquire(Service::Transcription) {
+                        Some(transcriber) => match ledger.acquire(Service::Transcription) {
                             Err(error) => Err(error.to_string()),
                             Ok(()) => transcriber
                                 .transcribe(self.bytes.to_vec(), &self.file_name)
@@ -188,7 +188,7 @@ impl Tool for ReadAttachment {
             format!("attachment:{}", attachment.file_name),
         );
         let page = attachment
-            .text(self.transcriber.as_ref(), &self.task.meter)
+            .text(self.transcriber.as_ref(), &self.task.ledger)
             .await?;
         let view = PageView::of(
             &page,

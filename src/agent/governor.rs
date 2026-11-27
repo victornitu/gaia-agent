@@ -31,9 +31,9 @@ use rig::message::{AssistantContent, Message};
 use serde::{Deserialize, Serialize};
 
 use super::answer::{Extraction, extract};
-use super::budget::{CostModel, tokens_for_chars};
+use super::budget::{ModelReservation, TaskLedger, refuses_unknown_cost, tokens_for_chars};
 use super::prompts::{AMBIGUOUS_ANSWER_LINES, MISSING_ANSWER_LINE};
-use crate::config::{Limits, UnknownCostPolicy};
+use crate::config::Limits;
 use crate::redact::Redactor;
 use crate::tools::text::truncate;
 
@@ -168,15 +168,12 @@ pub struct TaskState {
     pub model_calls: u32,
     /// Requests admitted (sent or about to be sent).
     pub model_requests: u32,
-    pub requests_without_usage: u32,
     pub tool_calls: u32,
     pub skipped_tool_calls: u32,
-    /// Estimated model cost of reported usage; `None` once any reported
-    /// usage could not be priced.
-    pub model_cost_usd: Option<f64>,
     identical_calls: HashMap<String, u32>,
     format_retries: u32,
-    in_flight: bool,
+    /// The ledger reservation of the request awaiting a response.
+    in_flight: Option<ModelReservation>,
     /// Size of the previous request of this attempt: (input, output).
     last_request: Option<(u64, u64)>,
     /// Characters of tool output added since the previous request.
@@ -187,6 +184,9 @@ pub struct TaskState {
     pub snapshot: Option<Vec<Message>>,
     /// Set when the governor refused a request; the next one is refused too.
     pub stopped: Option<String>,
+    /// A response reported no usage under the refuse policy: no further
+    /// request, not even a forced answer.
+    stopped_by_unknown_usage: bool,
 }
 
 impl Default for TaskState {
@@ -196,18 +196,17 @@ impl Default for TaskState {
             usage: Usage::new(),
             model_calls: 0,
             model_requests: 0,
-            requests_without_usage: 0,
             tool_calls: 0,
             skipped_tool_calls: 0,
-            model_cost_usd: Some(0.0),
             identical_calls: HashMap::new(),
             format_retries: 0,
-            in_flight: false,
+            in_flight: None,
             last_request: None,
             pending_chars: 0,
             phase: Phase::Research,
             snapshot: None,
             stopped: None,
+            stopped_by_unknown_usage: false,
         }
     }
 }
@@ -215,7 +214,8 @@ impl Default for TaskState {
 #[derive(Clone)]
 pub struct Governor {
     limits: Limits,
-    cost: CostModel,
+    /// The task's spend authority, shared with the tools.
+    ledger: Arc<TaskLedger>,
     pricing: Option<rig::catalog::Pricing>,
     max_output_tokens: u64,
     state: Arc<Mutex<TaskState>>,
@@ -229,9 +229,10 @@ impl Governor {
         pricing: Option<rig::catalog::Pricing>,
         max_output_tokens: u64,
         redactor: Redactor,
+        ledger: Arc<TaskLedger>,
     ) -> Self {
         Self {
-            cost: CostModel::new(pricing.as_ref(), &limits),
+            ledger,
             limits,
             pricing,
             max_output_tokens,
@@ -243,6 +244,10 @@ impl Governor {
 
     pub fn state(&self) -> Arc<Mutex<TaskState>> {
         self.state.clone()
+    }
+
+    pub fn ledger(&self) -> &Arc<TaskLedger> {
+        &self.ledger
     }
 
     pub fn at_ms(&self) -> u64 {
@@ -289,9 +294,8 @@ impl Governor {
     pub fn settle_in_flight(&self, reason: &str) {
         let at_ms = self.at_ms();
         self.with_state(|state| {
-            if state.in_flight {
-                state.in_flight = false;
-                state.requests_without_usage += 1;
+            if let Some(reservation) = state.in_flight.take() {
+                self.ledger.settle_unanswered(reservation);
                 state.events.push(TraceEvent::UsageUnknown {
                     at_ms,
                     reason: reason.to_owned(),
@@ -311,8 +315,9 @@ impl Governor {
         }
     }
 
-    /// Whether a forced answer fits the remaining budget; if so, switch to
-    /// the fallback phase. Otherwise the reason it does not.
+    /// Whether a forced answer fits the remaining budget (tokens, model
+    /// calls, and the combined task cost in the ledger); if so, switch to the
+    /// fallback phase. Otherwise the reason it does not.
     pub fn enter_fallback(&self) -> Result<(), String> {
         let decision = self.with_state(|state| {
             if state.model_requests >= self.limits.max_model_calls {
@@ -320,9 +325,6 @@ impl Governor {
                     "the model-call budget of {} is spent",
                     self.limits.max_model_calls
                 ));
-            }
-            if state.requests_without_usage > 0 && self.refuses_unknown_cost() {
-                return Err("earlier requests have unknown cost and the cost policy is refuse".to_owned());
             }
             let snapshot_chars = state
                 .snapshot
@@ -338,16 +340,16 @@ impl Governor {
                     self.limits.max_tokens_per_task
                 ));
             }
-            if let (Some(cap), Some(spent), Some(next)) = (
-                self.limits.max_cost_usd_per_task,
-                state.model_cost_usd,
-                self.cost.project(input, FALLBACK_OUTPUT_TOKENS),
-            ) && spent + next > cap
-            {
-                return Err(format!(
-                    "a forced answer (~${next:.3}) would exceed the task cost cap (${spent:.3} of ${cap:.2} spent)"
-                ));
+            if state.stopped_by_unknown_usage {
+                return Err(
+                    "an earlier response reported no usage and the cost policy is refuse"
+                        .to_owned(),
+                );
             }
+            self.ledger.release_answer_reserve();
+            self.ledger
+                .check_model(Some((input, FALLBACK_OUTPUT_TOKENS)))
+                .map_err(|reason| format!("a forced answer does not fit: {reason}"))?;
             state.phase = Phase::Fallback;
             state.stopped = None;
             Ok(())
@@ -361,14 +363,14 @@ impl Governor {
         decision
     }
 
-    fn refuses_unknown_cost(&self) -> bool {
-        self.limits.unknown_cost == UnknownCostPolicy::Refuse
-            && (self.limits.max_cost_usd_per_task.is_some()
-                || self.limits.max_cost_usd_per_run.is_some())
-    }
-
-    /// Admission decision for the next model request.
-    fn admit(&self, state: &TaskState, conversation_chars: usize) -> Result<(), String> {
+    /// Admission decision for the next model request: call and token
+    /// limits here, then the combined cost in the task ledger, which holds
+    /// the reservation until the response is settled.
+    fn admit(
+        &self,
+        state: &TaskState,
+        conversation_chars: usize,
+    ) -> Result<ModelReservation, String> {
         if let Some(reason) = &state.stopped {
             return Err(reason.clone());
         }
@@ -381,12 +383,6 @@ impl Governor {
                 state.model_requests, self.limits.max_model_calls
             ));
         }
-        if state.requests_without_usage > 0 && self.refuses_unknown_cost() {
-            return Err(
-                "a previous request reported no usage, so further cost cannot be estimated"
-                    .to_owned(),
-            );
-        }
         let next_input = Self::next_input(state, conversation_chars);
         let next_output = if fallback {
             FALLBACK_OUTPUT_TOKENS
@@ -394,12 +390,8 @@ impl Governor {
             self.max_output_tokens
         };
         // The forced answer after this request re-sends everything.
-        let reserve_input = next_input + next_output;
-        let (reserve_input, reserve_output) = if fallback {
-            (0, 0)
-        } else {
-            (reserve_input, FALLBACK_OUTPUT_TOKENS)
-        };
+        let reserve = (!fallback).then_some((next_input + next_output, FALLBACK_OUTPUT_TOKENS));
+        let (reserve_input, reserve_output) = reserve.unwrap_or((0, 0));
         let used = total_tokens(&state.usage);
         let projected = used + next_input + next_output + reserve_input + reserve_output;
         if projected > self.limits.max_tokens_per_task {
@@ -410,25 +402,11 @@ impl Governor {
                 self.limits.max_tokens_per_task
             ));
         }
-        if let Some(cap) = self.limits.max_cost_usd_per_task {
-            match (
-                state.model_cost_usd,
-                self.cost.project(next_input, next_output),
-                self.cost.project(reserve_input, reserve_output),
-            ) {
-                (Some(spent), Some(next), Some(reserve)) if spent + next + reserve > cap => {
-                    return Err(format!(
-                        "task cost cap: ${spent:.3} spent, next request ~${next:.3}, forced-answer reserve ~${reserve:.3}, cap ${cap:.2}"
-                    ));
-                }
-                (Some(_), Some(_), Some(_)) => {}
-                _ if self.refuses_unknown_cost() => {
-                    return Err("the task cost cannot be estimated (no prices)".to_owned());
-                }
-                _ => {}
-            }
-        }
-        Ok(())
+        let priced = self.pricing.is_some();
+        self.ledger.admit_model(
+            priced.then_some((next_input, next_output)),
+            if priced { reserve } else { None },
+        )
     }
 }
 
@@ -495,9 +473,9 @@ impl AgentHook for Governor {
             .min(MAX_PROJECTED_CHARS);
         let at_ms = self.at_ms();
         let decision = self.with_state(|state| match self.admit(state, conversation_chars) {
-            Ok(()) => {
+            Ok(reservation) => {
                 state.model_requests += 1;
-                state.in_flight = true;
+                state.in_flight = Some(reservation);
                 let mut snapshot: Vec<Message> = event
                     .history
                     .iter()
@@ -590,38 +568,43 @@ impl AgentHook for Governor {
                 }
             }
             let usage = response.usage;
-            let reported = usage.input_tokens.is_some() || usage.output_tokens.is_some();
-            let cost = self
-                .pricing
-                .as_ref()
-                .and_then(|pricing| pricing.cost(&usage))
-                .map(|cost| cost.total);
-            let refuses = self.refuses_unknown_cost();
+            let reported = usage.input_tokens.is_some() && usage.output_tokens.is_some();
             self.with_state(|state| {
-                state.in_flight = false;
+                let reservation = state.in_flight.take().unwrap_or(ModelReservation {
+                    usd: 0.0,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                });
+                self.ledger
+                    .settle_model(reservation, &usage, self.pricing.as_ref());
                 state.model_calls += 1;
                 state.usage += usage;
                 state.pending_chars = 0;
+                // An unreported count is replaced by its projection, so the
+                // next request's projection does not start from zero.
                 state.last_request = Some((
-                    usage.input_tokens.unwrap_or(0),
-                    usage.output_tokens.unwrap_or(0),
+                    usage.input_tokens.unwrap_or(reservation.input_tokens),
+                    usage.output_tokens.unwrap_or(reservation.output_tokens),
                 ));
-                state.model_cost_usd = match (state.model_cost_usd, cost) {
-                    (Some(spent), Some(cost)) => Some(spent + cost),
-                    _ => None,
-                };
                 if !reported {
-                    state.requests_without_usage += 1;
                     state.events.push(TraceEvent::UsageUnknown {
                         at_ms,
-                        reason: "the provider response carried no usage".to_owned(),
+                        reason: "the provider response did not report its full usage; the \
+                                 missing part is charged at its projection"
+                            .to_owned(),
                     });
-                    if refuses {
-                        state.stopped = Some(
-                            "a response reported no usage, so further cost cannot be estimated"
-                                .to_owned(),
-                        );
-                    }
+                }
+                // With no usage at all, the size of the conversation is no
+                // longer measured: under the refuse policy, stop spending.
+                if usage.input_tokens.is_none()
+                    && usage.output_tokens.is_none()
+                    && refuses_unknown_cost(&self.limits)
+                {
+                    state.stopped = Some(
+                        "a response reported no usage, so further cost cannot be estimated"
+                            .to_owned(),
+                    );
+                    state.stopped_by_unknown_usage = true;
                 }
                 state.events.push(TraceEvent::ModelCall {
                     at_ms,

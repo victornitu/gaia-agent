@@ -75,6 +75,10 @@ regex = "1"
 bytes = "1"
 tempfile = "3"
 
+[build-dependencies]
+# build.rs compiles src/provenance.rs to digest the build inputs.
+sha2 = "0.11"
+
 [dev-dependencies]
 rig = { version = "=0.47.1", default-features = false, features = ["reqwest", "agent", "derive", "rustls", "test-utils"] }
 wiremock = "0.6"

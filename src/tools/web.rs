@@ -83,7 +83,7 @@ impl Tool for WebSearch {
         self.policy
             .check_search_query(query, &self.task.question)
             .map_err(ToolError::Refused)?;
-        self.task.meter.acquire(Service::Search)?;
+        self.task.ledger.acquire(Service::Search)?;
         self.task
             .record_source(Self::NAME_STR, format!("search:{query}"));
         let max_results = args.max_results.unwrap_or(6).clamp(1, 10);

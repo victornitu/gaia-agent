@@ -129,7 +129,7 @@ impl Tool for YoutubeVideo {
         };
         self.task.record_source(Self::NAME_STR, url.as_str());
         let (analysis, note) = match &self.analyzer {
-            Some(analyzer) => match self.task.meter.acquire(Service::Video) {
+            Some(analyzer) => match self.task.ledger.acquire(Service::Video) {
                 Err(error) => (None, Some(error.to_string())),
                 Ok(()) => match analyzer.ask(&url, &args.question).await {
                     Ok(answer) => (Some(answer), None),

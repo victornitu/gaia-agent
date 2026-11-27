@@ -9,14 +9,27 @@
 //! * the identity is recorded in the manifest when a run first executes;
 //! * a resume whose **fingerprint** differs is refused, with the list of
 //!   differing components;
-//! * a resume from a different **source revision** (or an uncommitted
-//!   tree) with an identical fingerprint is refused unless the operator
-//!   explicitly allows it, and the allowance is recorded in the manifest.
+//! * a resume from different **build contents** with an identical
+//!   fingerprint is refused unless the operator explicitly allows it; the
+//!   allowance is recorded in the manifest, and every attempt records the
+//!   build that executed it ([`crate::agent::AttemptProvenance`]).
 //!
-//! Operational settings that do not change what a task does (credentials,
-//! concurrency, the run-level cost cap, the data directory) are not part of
-//! the identity: rotating a key never invalidates a run, and no credential
-//! is ever written into the manifest.
+//! Build contents are identified by [`crate::provenance`]'s digest of the
+//! source files, which works without `.git`; the Git revision is recorded
+//! beside it when known, and the compiler version too.
+//!
+//! **Part of the fingerprint** (task-level experimental configuration):
+//! model and generation settings, prompts, tools and their configuration,
+//! per-task limits, the integrity policy, and every **price** that drives
+//! admission: the model's catalog prices and the operator's secondary-service
+//! prices (R2-P2-05). A price change changes which operations a task may
+//! perform, so it is a different experiment.
+//!
+//! **Not part of it** (operational settings that do not change what a task
+//! does): credentials, concurrency, the run-level cost cap, the data
+//! directory. Rotating a key never invalidates a run, and no credential is
+//! ever written into the manifest. Service endpoints are fixed per provider
+//! in the code, so the provider name identifies them.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -34,6 +47,12 @@ pub struct Experiment {
     pub source_commit: String,
     /// "true", "false" or "unknown" (see `build.rs`).
     pub source_dirty: String,
+    /// Digest of the build inputs (see [`crate::provenance`]). Empty in
+    /// records written before it existed.
+    #[serde(default)]
+    pub source_sha256: String,
+    #[serde(default)]
+    pub rustc_version: String,
     pub rig_version: String,
     pub model: String,
     pub generation: serde_json::Value,
@@ -42,7 +61,13 @@ pub struct Experiment {
     pub tool_config: serde_json::Value,
     pub task_limits: serde_json::Value,
     pub integrity_policy_sha256: String,
+    /// Prices used for admission and accounting.
+    #[serde(default)]
+    pub prices: serde_json::Value,
 }
+
+/// This binary's build-content digest.
+pub const SOURCE_SHA256: &str = env!("GAIA_SOURCE_SHA256");
 
 /// The benchmark a run was drawn from.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -133,6 +158,15 @@ impl Experiment {
             "task_retries": limits.task_retries,
         });
         let integrity_policy_sha256 = digest_json(&services.http.policy().describe());
+        let prices = serde_json::json!({
+            "model": agent.model.pricing().map(|pricing| serde_json::json!({
+                "input": pricing.input,
+                "output": pricing.output,
+                "cache_read": pricing.cache_read,
+                "cache_write": pricing.cache_write,
+            })),
+            "services": limits.service_prices,
+        });
         let app_version = env!("CARGO_PKG_VERSION").to_owned();
         let fingerprint = digest_json(&serde_json::json!({
             "app_version": app_version,
@@ -144,12 +178,15 @@ impl Experiment {
             "tool_config": tool_config,
             "task_limits": task_limits,
             "integrity_policy_sha256": integrity_policy_sha256,
+            "prices": prices,
         }));
         Self {
             fingerprint,
             app_version,
             source_commit: env!("GAIA_SOURCE_COMMIT").to_owned(),
             source_dirty: env!("GAIA_SOURCE_DIRTY").to_owned(),
+            source_sha256: SOURCE_SHA256.to_owned(),
+            rustc_version: env!("GAIA_RUSTC_VERSION").to_owned(),
             rig_version: RIG_VERSION.to_owned(),
             model: agent.model.reference.clone(),
             generation,
@@ -158,6 +195,7 @@ impl Experiment {
             tool_config,
             task_limits,
             integrity_policy_sha256,
+            prices,
         }
     }
 
@@ -185,21 +223,33 @@ impl Experiment {
                 "integrity policy",
                 self.integrity_policy_sha256 == current.integrity_policy_sha256,
             );
+            differs("prices", self.prices == current.prices);
             if differences.is_empty() {
                 differences.push("fingerprint".to_owned());
             }
             return Compatibility::Incompatible(differences);
         }
-        let known_clean = |experiment: &Experiment| {
-            experiment.source_commit != "unknown" && experiment.source_dirty == "false"
+        // The content digest decides when both sides have one; records
+        // written before it existed fall back to a clean, known commit.
+        let same_source = if !self.source_sha256.is_empty() && !current.source_sha256.is_empty() {
+            self.source_sha256 == current.source_sha256
+        } else {
+            let known_clean = |experiment: &Experiment| {
+                experiment.source_commit != "unknown" && experiment.source_dirty == "false"
+            };
+            self.source_commit == current.source_commit && known_clean(self) && known_clean(current)
         };
-        if self.source_commit == current.source_commit && known_clean(self) && known_clean(current)
-        {
+        if same_source {
             Compatibility::Same
         } else {
             let describe = |experiment: &Experiment| {
+                let digest = if experiment.source_sha256.is_empty() {
+                    "no content digest"
+                } else {
+                    &experiment.source_sha256[..12]
+                };
                 format!(
-                    "{} (dirty: {})",
+                    "{digest} (commit {}, dirty: {})",
                     experiment.source_commit, experiment.source_dirty
                 )
             };

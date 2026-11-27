@@ -35,7 +35,7 @@ use crate::gaia::{Attachment, Question};
 use crate::redact::Redactor;
 use crate::tools::attachment::LoadedAttachment;
 use crate::tools::{Services, Source, TaskContext, Toolkit};
-use budget::{Accounting, CostModel};
+use budget::{Accounting, CostModel, TaskLedger};
 use governor::{FALLBACK_OUTPUT_TOKENS, Governor, TraceEvent, total_tokens};
 pub use model::ModelHandle;
 
@@ -54,6 +54,9 @@ pub enum TaskStatus {
     Failed,
     /// Cancelled by the operator.
     Cancelled,
+    /// The process stopped during the attempt (found by recovery). Its
+    /// spend is unknown and charged at its reservation.
+    Interrupted,
 }
 
 impl TaskStatus {
@@ -108,7 +111,21 @@ pub struct TaskResult {
     /// the runner executed the task, 2 after a resume re-ran it, ...).
     #[serde(default = "first_attempt")]
     pub run_attempt: u32,
+    /// The experiment and the build that executed this attempt, set by the
+    /// evaluation runner.
+    #[serde(default)]
+    pub provenance: Option<AttemptProvenance>,
     pub trace: Vec<TraceEvent>,
+}
+
+/// What executed one attempt. After a resume with an allowed source change,
+/// attempts of one run can differ here, and submission candidates list
+/// every build their answers came from.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct AttemptProvenance {
+    pub experiment_fingerprint: String,
+    pub source_commit: String,
+    pub source_sha256: String,
 }
 
 fn first_attempt() -> u32 {
@@ -214,11 +231,15 @@ impl GaiaAgent {
         let started_at = Utc::now();
         let clock = Instant::now();
         let limits = &self.services.limits;
+        // One spend authority per task, shared by the governor (model
+        // requests) and the tools (secondary services).
+        let ledger = Arc::new(TaskLedger::new(self.cost_model(), limits));
         let governor = Governor::new(
             limits.clone(),
             self.model.pricing().cloned(),
             self.model_config.max_output_tokens,
             self.redactor.clone(),
+            ledger.clone(),
         );
         let research_deadline = control
             .deadline
@@ -226,7 +247,12 @@ impl GaiaAgent {
             .unwrap_or(clock);
 
         if let Some(refusal) = self.cost_refusal() {
-            let task = TaskContext::new(&question.question, None, limits, Some(control.deadline));
+            let task = TaskContext::new(
+                &question.question,
+                None,
+                ledger.clone(),
+                Some(control.deadline),
+            );
             return self.finish(
                 question,
                 None,
@@ -256,8 +282,12 @@ impl GaiaAgent {
         let loaded = match prepared {
             Ok(loaded) => loaded,
             Err(error) => {
-                let task =
-                    TaskContext::new(&question.question, None, limits, Some(control.deadline));
+                let task = TaskContext::new(
+                    &question.question,
+                    None,
+                    ledger.clone(),
+                    Some(control.deadline),
+                );
                 return self.finish(
                     question,
                     None,
@@ -279,7 +309,7 @@ impl GaiaAgent {
         let task = Arc::new(TaskContext::new(
             &question.question,
             loaded,
-            limits,
+            ledger.clone(),
             Some(control.deadline),
         ));
 
@@ -455,24 +485,14 @@ impl GaiaAgent {
         } else {
             status
         };
-        let cost_model = self.cost_model();
         let state = governor.state();
         let state = state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let service_calls = task.meter.calls();
-        let model_cost_usd = self.model.pricing().and(state.model_cost_usd);
-        let service_cost_usd = budget::service_cost(&cost_model, service_calls);
-        let accounting = Accounting {
-            model_requests: state.model_requests,
-            requests_without_usage: state.requests_without_usage,
-            service_calls,
-            model_cost_usd,
-            service_cost_usd,
-            complete: state.requests_without_usage == 0
-                && model_cost_usd.is_some()
-                && service_cost_usd.is_some(),
-        };
+        // The same ledger that admitted every operation produces the totals.
+        let accounting = task.ledger.accounting(state.model_requests);
+        let model_cost_usd = accounting.model_cost_usd;
+        let service_cost_usd = accounting.service_cost_usd;
         TaskResult {
             task_id: question.task_id.clone(),
             question: question.question.clone(),
@@ -482,7 +502,7 @@ impl GaiaAgent {
             answer,
             raw_answer,
             final_message: final_message.map(|text| self.redactor.redact(&text)),
-            error,
+            error: error.map(|error| self.redactor.redact(&error)),
             started_at,
             finished_at: Utc::now(),
             duration_ms: elapsed_ms(clock),
@@ -494,8 +514,17 @@ impl GaiaAgent {
             skipped_tool_calls: state.skipped_tool_calls,
             attempts,
             accounting,
-            sources: task.sources(),
+            // Queries and URLs come from the model; redact them like the trace.
+            sources: task
+                .sources()
+                .into_iter()
+                .map(|source| Source {
+                    reference: self.redactor.redact(&source.reference),
+                    ..source
+                })
+                .collect(),
             run_attempt: 1,
+            provenance: None,
             trace: state.events.clone(),
         }
     }

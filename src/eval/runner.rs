@@ -12,11 +12,23 @@
 //!   it was started with (see [`super::experiment`]).
 //! * **Cost admission.** With a run cap, a task starts only if
 //!   `known spend + reservations of running tasks + this task's ceiling`
-//!   fits. Known spend includes *every* persisted attempt, failed or
-//!   cancelled ones too, across resumes. A request that never reported usage
-//!   is charged at a conservative per-request estimate under the `refuse`
-//!   policy (and at zero, flagged incomplete, under `allow`). At most
-//!   `concurrency` model requests are outstanding at any time.
+//!   fits. Known spend includes *every* persisted attempt, failed,
+//!   cancelled and interrupted ones too, across resumes, each charged once:
+//!   its reported spend plus the conservative projection of anything it
+//!   could not report. The task ceiling is the task cost cap, which the
+//!   task's own [`TaskLedger`](crate::agent::budget::TaskLedger) enforces
+//!   over the model and every secondary service together (R2-P1-01).
+//! * **Waiting is not exhaustion** (R2-P2-01). When the next task does not
+//!   fit only because running tasks hold reservations, the runner waits for
+//!   one of them to settle; it declares the budget exhausted only when the
+//!   task would not fit even with no reservation outstanding (settled spend
+//!   only grows). Waiting happens on task completions, so it neither spins
+//!   nor queues without bound, and stop, abort and storage failures end it.
+//! * **Durable start** (R2-P1-02). Before a task does any billable work, its
+//!   attempt-start record, with the reservation, is persisted. If that write
+//!   fails the task does not start. If the process dies, the next lock
+//!   holder finds the start without a terminal record and charges the full
+//!   reservation (see [`RunStore::reconcile`]).
 //! * **No silent loss.** A result that cannot be saved stops the run: no
 //!   new task starts, the status becomes `StorageFailed` (if that can still
 //!   be written) and the error is returned to the operator.
@@ -32,15 +44,17 @@
 //!   requests counted as "usage unknown". Interrupting a request locally
 //!   does not prove the provider stopped processing (or billing) it.
 
-use std::sync::{Arc, Mutex};
+use std::collections::VecDeque;
+use std::sync::Arc;
 
 use futures::StreamExt;
+use futures::stream::FuturesUnordered;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
 use super::experiment::{Compatibility, Experiment};
-use super::store::{ResumeRecord, RunManifest, RunStatus, RunStore, StoreError};
-use crate::agent::{GaiaAgent, TaskControl, TaskResult, TaskStatus};
+use super::store::{AttemptStart, ResumeRecord, RunManifest, RunStatus, RunStore, StoreError};
+use crate::agent::{AttemptProvenance, GaiaAgent, TaskControl, TaskResult, TaskStatus};
 use crate::config::UnknownCostPolicy;
 use crate::gaia::{GaiaClient, Question};
 
@@ -117,12 +131,52 @@ pub struct Evaluator {
     pub allow_source_change: bool,
 }
 
-/// Run-level spend: known estimates and reservations of running tasks.
+/// Run-level spend: settled charges and reservations of running tasks.
 #[derive(Debug, Default)]
 struct Ledger {
     spent: f64,
     reserved: f64,
     incomplete: bool,
+}
+
+/// The admission decision for the next task.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Admission {
+    /// Start it, holding this reservation (`None`: no ceiling is known).
+    Admit(Option<f64>),
+    /// It fits once running tasks settle their reservations.
+    Wait,
+    /// It does not fit even with nothing reserved: settled spend only grows.
+    Unaffordable,
+}
+
+impl Ledger {
+    fn admission(&self, budget: Option<f64>, ceiling: Option<f64>) -> Admission {
+        match (budget, ceiling) {
+            (Some(budget), Some(ceiling)) if self.spent + ceiling > budget => {
+                Admission::Unaffordable
+            }
+            (Some(budget), Some(ceiling)) if self.spent + self.reserved + ceiling > budget => {
+                Admission::Wait
+            }
+            (_, ceiling) => Admission::Admit(ceiling),
+        }
+    }
+
+    fn settle(&mut self, reservation: Option<f64>, charge: f64, incomplete: bool) {
+        self.reserved = (self.reserved - reservation.unwrap_or(0.0)).max(0.0);
+        self.spent += charge;
+        self.incomplete |= incomplete;
+    }
+}
+
+/// Why the dispatcher stopped admitting tasks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Halt {
+    Stop,
+    Abort,
+    Budget,
+    Storage,
 }
 
 impl Evaluator {
@@ -137,10 +191,18 @@ impl Evaluator {
         }
     }
 
-    /// Known spend of an attempt, charging unreported requests per policy.
+    /// What the run ledger charges for an attempt: its known spend plus the
+    /// projection of everything it could not report. Records written before
+    /// the task ledger (no `unreported_cost_usd`) charge each unreported
+    /// request at a conservative per-request projection instead.
     fn charge(&self, result: &TaskResult) -> f64 {
         let accounting = &result.accounting;
-        let unknown = f64::from(accounting.requests_without_usage);
+        let known = result
+            .estimated_cost_usd
+            .unwrap_or_else(|| accounting.known_cost_usd());
+        if accounting.unreported_cost_usd > 0.0 || accounting.requests_without_usage == 0 {
+            return known + accounting.unreported_cost_usd;
+        }
         let per_unknown_request = match self.agent.limits().unknown_cost {
             UnknownCostPolicy::Allow => 0.0,
             UnknownCostPolicy::Refuse => self
@@ -152,10 +214,42 @@ impl Evaluator {
                 )
                 .unwrap_or(0.0),
         };
-        result
-            .estimated_cost_usd
-            .unwrap_or_else(|| accounting.known_cost_usd())
-            + unknown * per_unknown_request
+        known + f64::from(accounting.requests_without_usage) * per_unknown_request
+    }
+
+    fn incomplete(result: &TaskResult) -> bool {
+        !result.accounting.complete
+            && (result.accounting.model_requests > 0 || result.status == TaskStatus::Interrupted)
+    }
+
+    fn provenance(&self) -> AttemptProvenance {
+        AttemptProvenance {
+            experiment_fingerprint: self.experiment.fingerprint.clone(),
+            source_commit: self.experiment.source_commit.clone(),
+            source_sha256: self.experiment.source_sha256.clone(),
+        }
+    }
+
+    /// Allocate the next attempt of a task and persist its start record.
+    /// Nothing billable may happen before this returns `Ok`.
+    fn start_attempt(
+        &self,
+        run_id: &str,
+        question: &Question,
+        reservation: Option<f64>,
+    ) -> Result<u32, StoreError> {
+        let run_attempt = self.store.next_attempt_number(run_id, &question.task_id)?;
+        self.store.begin_attempt(&AttemptStart {
+            run_id: run_id.to_owned(),
+            task_id: question.task_id.clone(),
+            run_attempt,
+            started_at: chrono::Utc::now(),
+            experiment_fingerprint: Some(self.experiment.fingerprint.clone()),
+            source_sha256: Some(self.experiment.source_sha256.clone()),
+            reserved_usd: reservation,
+            pid: std::process::id(),
+        })?;
+        Ok(run_attempt)
     }
 
     /// Check (and on first execution, record) the experiment identity.
@@ -194,6 +288,7 @@ impl Evaluator {
                             at: chrono::Utc::now(),
                             source_commit: self.experiment.source_commit.clone(),
                             source_dirty: self.experiment.source_dirty.clone(),
+                            source_sha256: self.experiment.source_sha256.clone(),
                             source_change_allowed: true,
                         });
                     })?;
@@ -213,8 +308,13 @@ impl Evaluator {
     ) -> Result<RunManifest, EvalError> {
         let _lock = self.store.lock_run(run_id)?;
         let manifest = self.store.load_manifest(run_id)?;
-        if let Some(record) = self.store.load_submission(run_id)?
-            && !record.state.is_definitely_unrecorded()
+        // Every submission attempt counts, not only the latest: a rejected
+        // retry does not hide an earlier uncertain or successful one.
+        if self
+            .store
+            .load_submissions(run_id)?
+            .iter()
+            .any(|record| !record.state.is_definitely_unrecorded())
         {
             return Err(EvalError::AlreadySubmitted(run_id.to_owned()));
         }
@@ -222,6 +322,14 @@ impl Evaluator {
             return Err(EvalError::CostPolicy(refusal));
         }
         self.admit_experiment(&manifest)?;
+        let budget = self.agent.limits().max_cost_usd_per_run;
+        let ceiling = self.agent.task_cost_ceiling();
+        // We hold the lock, so no live process owns an unfinished attempt:
+        // any start without a terminal record belongs to a dead process.
+        let reconciled = self.store.reconcile(run_id, ceiling)?;
+        if !reconciled.is_empty() {
+            tracing::warn!(run_id, attempts = ?reconciled, "recorded interrupted attempts at their reservation");
+        }
         let manifest = self.store.set_status(run_id, RunStatus::Running)?;
         let notify = |event: Progress| {
             if let Some(sink) = &progress {
@@ -232,112 +340,120 @@ impl Evaluator {
         let mut ledger = Ledger::default();
         for attempt in self.store.load_all_attempts(run_id)? {
             ledger.spent += self.charge(&attempt);
-            ledger.incomplete |=
-                !attempt.accounting.complete && attempt.accounting.model_requests > 0;
+            ledger.incomplete |= Self::incomplete(&attempt);
         }
-        let mut pending = Vec::new();
+        let mut queue = VecDeque::new();
         for question in &manifest.questions {
             match self.store.load_result(run_id, &question.task_id)? {
                 Some(result)
-                    if !matches!(result.status, TaskStatus::Failed | TaskStatus::Cancelled) => {}
-                _ => pending.push(question.clone()),
+                    if !matches!(
+                        result.status,
+                        TaskStatus::Failed | TaskStatus::Cancelled | TaskStatus::Interrupted
+                    ) => {}
+                _ => queue.push_back(question.clone()),
             }
         }
         notify(Progress::Started {
             run_id: run_id.to_owned(),
             total: manifest.questions.len(),
-            pending: pending.len(),
+            pending: queue.len(),
         });
 
-        let budget = self.agent.limits().max_cost_usd_per_run;
-        let ceiling = self.agent.task_cost_ceiling();
-        let ledger = Arc::new(Mutex::new(ledger));
-        let budget_hit = CancellationToken::new();
-        let storage_failed = CancellationToken::new();
         let concurrency = self.agent.limits().concurrency.max(1);
-
-        let mut results = futures::stream::iter(pending.into_iter().map(|question| {
-            let control = control.clone();
-            let ledger = ledger.clone();
-            let budget_hit = budget_hit.clone();
-            let storage_failed = storage_failed.clone();
-            let notify = &notify;
-            async move {
-                if control.stop.is_cancelled()
-                    || control.abort.is_cancelled()
-                    || budget_hit.is_cancelled()
-                    || storage_failed.is_cancelled()
-                {
-                    return None;
+        let mut running = FuturesUnordered::new();
+        let mut halt: Option<Halt> = None;
+        let mut storage_errors = Vec::new();
+        loop {
+            if running.is_empty() {
+                ledger.reserved = 0.0;
+            }
+            while halt.is_none() && running.len() < concurrency {
+                if control.abort.is_cancelled() {
+                    halt = Some(Halt::Abort);
+                    break;
                 }
-                let reservation = match (budget, ceiling) {
-                    (Some(budget), Some(ceiling)) => {
-                        let mut ledger = lock_ledger(&ledger);
-                        if ledger.spent + ledger.reserved + ceiling > budget {
-                            tracing::warn!(
-                                spent = ledger.spent,
-                                reserved = ledger.reserved,
-                                ceiling,
-                                budget,
-                                "run cost cap: not starting another task"
-                            );
-                            budget_hit.cancel();
-                            return None;
-                        }
-                        ledger.reserved += ceiling;
-                        ceiling
+                if control.stop.is_cancelled() {
+                    halt = Some(Halt::Stop);
+                    break;
+                }
+                if queue.is_empty() {
+                    break;
+                }
+                let reservation = match ledger.admission(budget, ceiling) {
+                    Admission::Admit(reservation) => reservation,
+                    Admission::Wait => break,
+                    Admission::Unaffordable => {
+                        tracing::warn!(
+                            spent = ledger.spent,
+                            ceiling,
+                            budget,
+                            "run cost cap: the next task cannot fit; no further tasks start"
+                        );
+                        halt = Some(Halt::Budget);
+                        break;
                     }
-                    _ => 0.0,
                 };
+                let Some(question) = queue.pop_front() else {
+                    break;
+                };
+                let run_attempt = match self.start_attempt(run_id, &question, reservation) {
+                    Ok(run_attempt) => run_attempt,
+                    Err(error) => {
+                        tracing::error!(%error, task_id = %question.task_id, "could not persist the attempt start; no task starts");
+                        storage_errors.push(format!("{}: {error}", question.task_id));
+                        halt = Some(Halt::Storage);
+                        break;
+                    }
+                };
+                ledger.reserved += reservation.unwrap_or(0.0);
                 notify(Progress::TaskStarted {
                     task_id: question.task_id.clone(),
                 });
-                let result = self.solve(&question, control.abort.clone()).await;
-                let mut ledger = lock_ledger(&ledger);
-                ledger.reserved -= reservation;
-                ledger.spent += self.charge(&result);
-                ledger.incomplete |=
-                    !result.accounting.complete && result.accounting.model_requests > 0;
-                Some(result)
+                let abort = control.abort.clone();
+                running.push(async move {
+                    let result = self.solve(&question, abort).await;
+                    (run_attempt, reservation, result)
+                });
             }
-        }))
-        .buffer_unordered(concurrency);
-
-        let mut storage_errors = Vec::new();
-        while let Some(result) = results.next().await {
-            let Some(mut result) = result else { continue };
-            let saved = self
-                .store
-                .load_attempts(run_id, &result.task_id)
-                .map(|attempts| {
-                    result.run_attempt = attempts
-                        .iter()
-                        .map(|attempt| attempt.run_attempt)
-                        .max()
-                        .unwrap_or(0)
-                        + 1;
-                })
-                .and_then(|()| self.store.save_attempt(run_id, &result));
-            if let Err(error) = saved {
-                tracing::error!(%error, task_id = %result.task_id, "could not save task result; stopping the run");
-                storage_errors.push(format!("{}: {error}", result.task_id));
-                storage_failed.cancel();
-                continue;
+            if running.is_empty() {
+                break;
             }
-            // Answers are evaluation evidence, not operational log content.
-            tracing::info!(
-                task_id = %result.task_id,
-                status = ?result.status,
-                has_answer = result.answer.is_some(),
-                duration_ms = result.duration_ms,
-                tool_calls = result.tool_calls,
-                "task finished"
-            );
-            notify(Progress::TaskFinished {
-                task_id: result.task_id.clone(),
-                status: result.status,
-                has_answer: result.answer.is_some(),
-            });
+            tokio::select! {
+                Some((run_attempt, reservation, mut result)) = running.next() => {
+                    result.run_attempt = run_attempt;
+                    result.provenance = Some(self.provenance());
+                    if let Err(error) = self.store.save_attempt(run_id, &result) {
+                        // The work happened but its record is lost: charge
+                        // the whole reservation rather than nothing.
+                        ledger.settle(reservation, reservation.unwrap_or(0.0).max(self.charge(&result)), true);
+                        tracing::error!(%error, task_id = %result.task_id, "could not save task result; stopping the run");
+                        storage_errors.push(format!("{}: {error}", result.task_id));
+                        halt = Some(Halt::Storage);
+                        continue;
+                    }
+                    ledger.settle(reservation, self.charge(&result), Self::incomplete(&result));
+                    // Answers are evaluation evidence, not operational log content.
+                    tracing::info!(
+                        task_id = %result.task_id,
+                        status = ?result.status,
+                        has_answer = result.answer.is_some(),
+                        duration_ms = result.duration_ms,
+                        tool_calls = result.tool_calls,
+                        "task finished"
+                    );
+                    notify(Progress::TaskFinished {
+                        task_id: result.task_id.clone(),
+                        status: result.status,
+                        has_answer: result.answer.is_some(),
+                    });
+                }
+                () = control.stop.cancelled(), if halt.is_none() => {
+                    halt = Some(Halt::Stop);
+                }
+                () = control.abort.cancelled(), if halt != Some(Halt::Abort) && halt != Some(Halt::Storage) => {
+                    halt = Some(Halt::Abort);
+                }
+            }
         }
 
         if !storage_errors.is_empty() {
@@ -359,7 +475,12 @@ impl Evaluator {
             self.store
                 .load_result(run_id, &question.task_id)
                 .map(|result| {
-                    all && result.is_some_and(|result| result.status != TaskStatus::Cancelled)
+                    all && result.is_some_and(|result| {
+                        !matches!(
+                            result.status,
+                            TaskStatus::Cancelled | TaskStatus::Interrupted
+                        )
+                    })
                 })
         })?;
         let (status, note) = if control.abort.is_cancelled() {
@@ -372,11 +493,12 @@ impl Evaluator {
                 RunStatus::Cancelled,
                 Some("stopped by the operator".to_owned()),
             )
-        } else if budget_hit.is_cancelled() {
+        } else if halt == Some(Halt::Budget) {
             (
                 RunStatus::BudgetExhausted,
                 Some(format!(
-                    "the next task's cost ceiling (${:.2}) would exceed the run cap",
+                    "${:.2} charged; the next task's cost ceiling (${:.2}) would exceed the run cap even with nothing reserved",
+                    ledger.spent,
                     ceiling.unwrap_or(0.0)
                 )),
             )
@@ -388,7 +510,7 @@ impl Evaluator {
                 Some("some tasks have no result".to_owned()),
             )
         };
-        let incomplete_costs = lock_ledger(&ledger).incomplete;
+        let incomplete_costs = ledger.incomplete;
         let manifest = self.store.update_manifest(run_id, |manifest| {
             manifest.status = status;
             manifest.note = match (note, incomplete_costs) {
@@ -437,12 +559,6 @@ impl Evaluator {
     }
 }
 
-fn lock_ledger(ledger: &Mutex<Ledger>) -> std::sync::MutexGuard<'_, Ledger> {
-    ledger
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
 fn failed(question: &Question, model: &str, status: TaskStatus, error: String) -> TaskResult {
     let now = chrono::Utc::now();
     TaskResult {
@@ -471,6 +587,7 @@ fn failed(question: &Question, model: &str, status: TaskStatus, error: String) -
         },
         sources: Vec::new(),
         run_attempt: 1,
+        provenance: None,
         trace: Vec::new(),
     }
 }

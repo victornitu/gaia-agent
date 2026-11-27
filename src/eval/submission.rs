@@ -15,10 +15,23 @@
 //!    state `Pending` **before** sending: two submitters, in one process or
 //!    two, cannot both acquire the same attempt;
 //! 5. it makes exactly one POST and records the outcome. Only outcomes that
-//!    prove nothing was recorded (`NotSent`, `Rejected`) allow another
-//!    attempt without ceremony; after `Pending` (a crash mid-submission),
+//!    prove nothing was recorded (`NotSent`, and `Rejected`: the 400, 404
+//!    and 422 responses the API documents for invalid input) allow another
+//!    attempt without ceremony. After `Pending` (a crash mid-submission),
 //!    `Uncertain` or `Succeeded`, another attempt requires the operator to
-//!    acknowledge that specific previous attempt.
+//!    acknowledge that specific attempt.
+//!
+//! The **whole** history decides (review finding R2-P2-04): the blocking
+//! attempt is the latest one that may have been recorded, even when later,
+//! rejected attempts followed it. An acknowledgement is part of one approval
+//! for one request; it is recorded on the attempt it authorised and never
+//! stored as standing permission.
+//!
+//! Every prerequisite is read fail-closed: if the submission history cannot
+//! be read, or the `Pending` record cannot be made durable, nothing is sent.
+//! If the outcome cannot be recorded after the POST, the error says what the
+//! server answered and the `Pending` record keeps the attempt visible as
+//! unknown.
 //!
 //! What this cannot guarantee: exactly-once delivery. The scoring API has
 //! no idempotency key, so after a timeout nobody on this side can know
@@ -62,6 +75,15 @@ pub enum SubmissionError {
         "submission outcome is UNKNOWN ({0}); check the leaderboard before doing anything else"
     )]
     Uncertain(String),
+    #[error(
+        "the submission was sent and ended as {state:?} ({outcome}), but recording that outcome failed ({error}); attempt {sequence} stays Pending (unknown) on disk"
+    )]
+    OutcomeNotRecorded {
+        sequence: u32,
+        state: SubmissionState,
+        outcome: String,
+        error: String,
+    },
 }
 
 /// Hugging Face usernames: letters, digits, `-`, `_`, `.`; 1-96 characters.
@@ -156,6 +178,14 @@ pub struct Candidate {
     /// Identity of every result the answers came from: task id, run
     /// attempt, finish time and answer.
     pub results_sha256: String,
+    /// Build-content digests of the attempts the answers came from (one
+    /// entry unless a source change was allowed on resume).
+    #[serde(default)]
+    pub source_sha256s: Vec<String>,
+    /// Whether `agent_code` names the evaluated commit (`.../tree/<commit>`)
+    /// rather than a branch that can move (`.../tree/main`).
+    #[serde(default)]
+    pub agent_code_pins_source: bool,
     pub questions_in_run: usize,
     pub benchmark_questions: Option<usize>,
     /// Digest over all of the above; what the human approves.
@@ -185,6 +215,18 @@ fn matches_digest(approved: &str, current: &str) -> bool {
     approved.len() >= 12 && current.starts_with(&approved.to_ascii_lowercase())
 }
 
+/// Whether `agent_code` is `https://huggingface.co/spaces/<user>/<space>/tree/<commit>`
+/// for the known commit (full hash, or a prefix of at least 7 characters).
+pub fn pins_commit(agent_code: &str, commit: &str) -> bool {
+    let Some((_, revision)) = agent_code.trim_end_matches('/').rsplit_once("/tree/") else {
+        return false;
+    };
+    commit != "unknown"
+        && revision.len() >= 7
+        && revision.chars().all(|c| c.is_ascii_hexdigit())
+        && commit.starts_with(&revision.to_ascii_lowercase())
+}
+
 /// Build the candidate for a run that is not executing.
 pub fn prepare(
     store: &RunStore,
@@ -209,9 +251,22 @@ pub fn prepare(
                 result.run_attempt,
                 result.finished_at,
                 &result.answer,
+                &result.provenance,
             )
         })
         .collect();
+    let mut source_sha256s: Vec<String> = results
+        .iter()
+        .filter(|result| result.answer.is_some())
+        .map(|result| {
+            result
+                .provenance
+                .as_ref()
+                .map_or_else(|| "unrecorded".to_owned(), |p| p.source_sha256.clone())
+        })
+        .collect();
+    source_sha256s.sort();
+    source_sha256s.dedup();
     let experiment = manifest.experiment.as_ref();
     let mut candidate = Candidate {
         run_id: run_id.to_owned(),
@@ -219,6 +274,9 @@ pub fn prepare(
         experiment_fingerprint: experiment.map(|experiment| experiment.fingerprint.clone()),
         source_commit: experiment.map(|experiment| experiment.source_commit.clone()),
         results_sha256: digest_json(&identities),
+        source_sha256s,
+        agent_code_pins_source: experiment
+            .is_some_and(|experiment| pins_commit(agent_code, &experiment.source_commit)),
         questions_in_run: manifest.questions.len(),
         benchmark_questions: manifest
             .benchmark
@@ -256,16 +314,23 @@ pub async fn submit(
             "the typed confirmation does not match the username".to_owned(),
         ));
     }
-    let previous = store.load_submission(run_id)?;
-    let sequence = match &previous {
-        None => 1,
-        Some(previous) if previous.state.is_definitely_unrecorded() => previous.sequence + 1,
-        Some(previous) if approval.override_of == Some(previous.sequence) => previous.sequence + 1,
-        Some(previous) => {
+    // Fail closed: an unreadable history is an error, never "no attempts".
+    let history = store.load_submissions(run_id)?;
+    let sequence = history.last().map_or(1, |last| last.sequence + 1);
+    let blocking = history
+        .iter()
+        .rev()
+        .find(|record| !record.state.is_definitely_unrecorded());
+    let override_of = match blocking {
+        None => None,
+        Some(blocking) if approval.override_of == Some(blocking.sequence) => {
+            Some(blocking.sequence)
+        }
+        Some(blocking) => {
             return Err(SubmissionError::AlreadySubmitted {
                 run_id: run_id.to_owned(),
-                sequence: previous.sequence,
-                state: previous.state,
+                sequence: blocking.sequence,
+                state: blocking.state,
             });
         }
     };
@@ -279,11 +344,7 @@ pub async fn submit(
         payload: candidate.payload.clone(),
         response: None,
         error: None,
-        override_of: approval.override_of.filter(|_| {
-            previous
-                .as_ref()
-                .is_some_and(|previous| !previous.state.is_definitely_unrecorded())
-        }),
+        override_of,
     };
     match store.create_submission(run_id, &record) {
         Ok(()) => {}
@@ -311,7 +372,7 @@ pub async fn submit(
             record.error = Some(reason.clone());
             Err(SubmissionError::Rejected(format!("not sent: {reason}")))
         }
-        Err(GaiaError::Status { status, detail }) if (400..500).contains(&status) => {
+        Err(GaiaError::Status { status, detail }) if DEFINITE_REJECTIONS.contains(&status) => {
             record.state = SubmissionState::Rejected;
             record.error = Some(format!("{status}: {detail}"));
             Err(SubmissionError::Rejected(format!("{status}: {detail}")))
@@ -322,11 +383,32 @@ pub async fn submit(
             Err(SubmissionError::Uncertain(error.to_string()))
         }
     };
-    // If even this write fails, the Pending record remains: the outcome is
-    // treated as unknown, which is the safe reading.
-    store.update_submission(run_id, &record)?;
+    // If this write fails, the durable Pending record remains: the attempt
+    // stays visible and is read as unknown, the safe reading. The operator
+    // is still told what the server answered.
+    if let Err(error) = store.update_submission(run_id, &record) {
+        let outcome = match &result {
+            Ok(response) => format!(
+                "score {} ({} of {} correct)",
+                response.score, response.correct_count, response.total_attempted
+            ),
+            Err(error) => error.to_string(),
+        };
+        return Err(SubmissionError::OutcomeNotRecorded {
+            sequence,
+            state: record.state,
+            outcome,
+            error: error.to_string(),
+        });
+    }
     result
 }
+
+/// Responses that prove the scoring API recorded nothing. The API's OpenAPI
+/// schema (checked 2026-11-27) documents exactly these for `POST /submit`:
+/// 400 invalid input, 404 unknown task id, 422 validation error. Any other
+/// status (401/403 from a proxy, 408, 409, 429, 5xx, ...) is uncertain.
+pub const DEFINITE_REJECTIONS: [u16; 3] = [400, 404, 422];
 
 #[cfg(test)]
 mod tests {
@@ -347,6 +429,18 @@ mod tests {
         assert!(validate_agent_code("http://huggingface.co/spaces/x/y").is_err());
         assert!(validate_agent_code("https://evil.example/spaces/x").is_err());
         assert!(validate_agent_code("short").is_err());
+    }
+
+    #[test]
+    fn code_urls_pin_a_commit_only_when_they_name_it() {
+        let commit = "e6287bd029dcc34db8e836432aceb57479e9867f";
+        let base = "https://huggingface.co/spaces/victornitu/Final_Assignment_Template/tree";
+        assert!(pins_commit(&format!("{base}/{commit}"), commit));
+        assert!(pins_commit(&format!("{base}/e6287bd"), commit));
+        assert!(!pins_commit(&format!("{base}/main"), commit));
+        assert!(!pins_commit(&format!("{base}/e628"), commit));
+        assert!(!pins_commit(&format!("{base}/0000000"), commit));
+        assert!(!pins_commit(&format!("{base}/{commit}"), "unknown"));
     }
 
     #[test]

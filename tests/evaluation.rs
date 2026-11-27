@@ -245,9 +245,15 @@ async fn resume_reruns_failures_and_keeps_attempt_history_and_spend() {
         .expect("load")
         .expect("saved");
     assert_eq!(failed.status, TaskStatus::Failed);
-    let failed_cost = failed.estimated_cost_usd.expect("priced");
+    // Its reported usage plus the projection of the request that failed
+    // without reporting any (R2-P1-01: unreported usage is charged).
+    let failed_cost = failed.accounting.charged_usd();
     assert!(
-        failed_cost > 0.0,
+        failed.accounting.unreported_cost_usd > 0.0,
+        "the failed request is charged at its projection: {failed:?}"
+    );
+    assert!(
+        failed_cost > failed.estimated_cost_usd.expect("priced"),
         "the failed attempt cost money: {failed:?}"
     );
 
@@ -286,9 +292,7 @@ async fn a_storage_failure_stops_the_run_and_is_surfaced() {
     ]);
     let f = fixture(&server, &model, limits());
     let run_id = create(&f, no_attachments());
-    let attempts = f.store.root().join(&run_id).join("attempts");
-    std::fs::remove_dir_all(&attempts).expect("remove");
-    std::fs::write(&attempts, b"not a directory").expect("block");
+    f.store.faults().arm("attempt-record");
 
     let error = run(&f, &run_id)
         .await
@@ -303,12 +307,47 @@ async fn a_storage_failure_stops_the_run_and_is_surfaced() {
     assert_eq!(manifest.status, RunStatus::StorageFailed);
     assert!(manifest.note.is_some());
 
-    // Fix the storage; the run is resumable and redoes the lost task.
-    std::fs::remove_file(&attempts).expect("unblock");
-    std::fs::create_dir_all(&attempts).expect("dir");
+    // Fix the storage; the run is resumable and redoes the lost task. The
+    // attempt whose result was lost is kept as interrupted and charged.
+    f.store.faults().disarm("attempt-record");
     let manifest = run(&f, &run_id).await.expect("resumes");
     assert_eq!(manifest.status, RunStatus::Completed);
     assert_eq!(f.store.load_results(&run_id).expect("results").len(), 3);
+    let history = f.store.load_all_attempts(&run_id).expect("history");
+    assert_eq!(history.len(), 4, "{history:?}");
+    assert_eq!(
+        history
+            .iter()
+            .filter(|attempt| attempt.status == TaskStatus::Interrupted)
+            .count(),
+        1
+    );
+}
+
+/// R2-P2-04: an unreadable attempt directory is not an empty one. Nothing
+/// runs, because the run's history and spend cannot be established.
+#[tokio::test]
+async fn an_unreadable_attempt_directory_stops_the_run_before_any_work() {
+    let server = scoring_api().await;
+    let model = MockCompletionModel::from_turns([MockTurn::text("FINAL ANSWER: a")]);
+    let f = fixture(&server, &model, limits());
+    let run_id = create(&f, vec![question("task-a", "q")]);
+    let attempts = f.store.root().join(&run_id).join("attempts");
+    std::fs::remove_dir_all(&attempts).expect("remove");
+    std::fs::write(&attempts, b"not a directory").expect("block");
+    let error = run(&f, &run_id).await.expect_err("refused");
+    assert!(
+        matches!(error, EvalError::Store(StoreError::Io(_))),
+        "{error}"
+    );
+    assert_eq!(model.request_count(), 0);
+    // The same through fault injection, for platforms where the file trick
+    // behaves differently.
+    std::fs::remove_file(&attempts).expect("unblock");
+    f.store.faults().arm("list-attempts");
+    assert!(run(&f, &run_id).await.is_err());
+    assert!(f.store.load_attempts(&run_id, "task-a").is_err());
+    assert_eq!(model.request_count(), 0);
 }
 
 #[tokio::test]
@@ -317,13 +356,13 @@ async fn corrupt_records_are_errors_not_missing_results() {
     let model = MockCompletionModel::from_turns([MockTurn::text("FINAL ANSWER: a")]);
     let f = fixture(&server, &model, limits());
     let run_id = create(&f, vec![question("task-a", "q")]);
-    let task = f
+    let attempt = f
         .store
         .root()
         .join(&run_id)
-        .join("tasks")
-        .join("task-a.json");
-    std::fs::write(&task, b"{ truncated").expect("write");
+        .join("attempts")
+        .join("task-a.1.json");
+    std::fs::write(&attempt, b"{ truncated").expect("write");
     let error = run(&f, &run_id).await.expect_err("refused");
     assert!(
         matches!(error, EvalError::Store(StoreError::Corrupt { .. })),
@@ -338,9 +377,13 @@ async fn corrupt_records_are_errors_not_missing_results() {
 
 // ------------------------------------------------------------ cost admission
 
-/// P1-01: concurrent tasks reserve their ceiling before starting.
+/// P1-01 and R2-P2-01: tasks reserve their ceiling before starting, and a
+/// task that does not fit beside a running one waits for it to settle
+/// instead of ending the run. Here the $1.5 run cap fits one $1 reservation
+/// at a time, and every task costs a fraction of a cent, so all three run,
+/// one after the other.
 #[tokio::test]
-async fn concurrent_tasks_respect_the_run_cost_reservation() {
+async fn reservations_serialize_tasks_and_waiting_is_not_exhaustion() {
     let server = scoring_api().await;
     let usage = Usage::new().input_tokens(1_000).output_tokens(100);
     let model = MockCompletionModel::from_turns([
@@ -368,14 +411,36 @@ async fn concurrent_tasks_respect_the_run_cost_reservation() {
         ..f
     };
     let run_id = create(&f, no_attachments());
-    let manifest = run(&f, &run_id).await.expect("runs");
-    assert_eq!(manifest.status, RunStatus::BudgetExhausted);
-    assert_eq!(
-        model.request_count(),
-        1,
-        "the second task's $1 ceiling did not fit beside the first"
+    let (running, peak) = (
+        Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        Arc::new(std::sync::atomic::AtomicUsize::new(0)),
     );
-    assert_eq!(f.store.load_results(&run_id).expect("results").len(), 1);
+    let sink: ProgressSink = {
+        let (running, peak) = (running.clone(), peak.clone());
+        Arc::new(move |event| match event {
+            Progress::TaskStarted { .. } => {
+                let now = running.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                peak.fetch_max(now, std::sync::atomic::Ordering::SeqCst);
+            }
+            Progress::TaskFinished { .. } => {
+                running.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            _ => {}
+        })
+    };
+    let manifest = f
+        .evaluator
+        .run(&run_id, RunControl::default(), Some(sink))
+        .await
+        .expect("runs");
+    assert_eq!(manifest.status, RunStatus::Completed, "{:?}", manifest.note);
+    assert_eq!(model.request_count(), 3);
+    assert_eq!(
+        peak.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the second $1 reservation never fit beside the first"
+    );
+    assert_eq!(f.store.load_results(&run_id).expect("results").len(), 3);
 }
 
 /// P1-01: a resume starts from the spend already recorded.
@@ -556,7 +621,7 @@ async fn a_source_change_needs_explicit_permission_and_is_recorded() {
                 .experiment
                 .as_mut()
                 .expect("recorded")
-                .source_commit = "0".repeat(40);
+                .source_sha256 = "0".repeat(64);
         })
         .expect("edit");
     f.evaluator.allow_source_change = false;
@@ -875,8 +940,10 @@ async fn a_changed_answer_invalidates_the_approval() {
         .load_result(&run_id, "task-a")
         .expect("load")
         .expect("saved");
+    // A later attempt (as a resume would record) changes the answer.
     result.answer = Some("beta".to_owned());
-    f.store.save_result(&run_id, &result).expect("save");
+    result.run_attempt += 1;
+    f.store.save_attempt(&run_id, &result).expect("save");
     let outcome = send(&f, &run_id, &approval).await;
     assert!(
         matches!(outcome, Err(SubmissionError::StaleCandidate { .. })),
@@ -1178,4 +1245,227 @@ fn completion_is_not_accuracy_and_missing_results_are_visible() {
     assert_eq!(summary.finished, 0);
     assert_eq!(summary.completion_rate, 0.0);
     assert_eq!(summary.benchmark_coverage, Some(0.0));
+}
+
+// ------------------------------------------------- second review: R2-P2-04
+
+/// Reproduced on the previous commit: only the latest record was read, so
+/// after [Uncertain, Rejected] a third POST went out with no override. Now
+/// the earlier uncertain attempt still blocks, and only an acknowledgement
+/// of *that* attempt unblocks it.
+#[tokio::test]
+async fn an_uncertain_attempt_stays_blocking_after_a_rejected_retry() {
+    let (server, f, run_id) =
+        submittable(ResponseTemplate::new(200).set_body_raw(SCORE, "application/json")).await;
+    let record = |sequence, state, override_of| SubmissionRecord {
+        sequence,
+        state,
+        submitted_by: "test".into(),
+        attempted_at: chrono::Utc::now(),
+        completed_at: None,
+        candidate_sha256: String::new(),
+        payload: gaia_agent::gaia::Submission {
+            username: USER.into(),
+            agent_code: CODE_URL.into(),
+            answers: vec![],
+        },
+        response: None,
+        error: None,
+        override_of,
+    };
+    f.store
+        .create_submission(&run_id, &record(1, SubmissionState::Uncertain, None))
+        .expect("1");
+    f.store
+        .create_submission(&run_id, &record(2, SubmissionState::Rejected, Some(1)))
+        .expect("2");
+    let blocked = send(&f, &run_id, &approve(&f, &run_id, None)).await;
+    assert!(
+        matches!(
+            blocked,
+            Err(SubmissionError::AlreadySubmitted { sequence: 1, .. })
+        ),
+        "{blocked:?}"
+    );
+    // Acknowledging the rejected attempt is not acknowledging the uncertain one.
+    let wrong = send(&f, &run_id, &approve(&f, &run_id, Some(2))).await;
+    assert!(matches!(
+        wrong,
+        Err(SubmissionError::AlreadySubmitted { .. })
+    ));
+    assert_eq!(posts(&server).await, 0);
+    // The run cannot be re-executed either: attempt 1 may be on record.
+    assert!(matches!(
+        run(&f, &run_id).await,
+        Err(EvalError::AlreadySubmitted(_))
+    ));
+    let sent = send(&f, &run_id, &approve(&f, &run_id, Some(1))).await;
+    assert!(sent.is_ok(), "{sent:?}");
+    let history = f.store.load_submissions(&run_id).expect("history");
+    assert_eq!(history.len(), 3, "the whole history is kept");
+    assert_eq!(history[2].override_of, Some(1));
+    // The acknowledgement was for one request: attempt 3 (succeeded) now
+    // blocks, and acknowledging attempt 1 again does not pass.
+    let again = send(&f, &run_id, &approve(&f, &run_id, Some(1))).await;
+    assert!(
+        matches!(
+            again,
+            Err(SubmissionError::AlreadySubmitted { sequence: 3, .. })
+        ),
+        "{again:?}"
+    );
+    assert_eq!(posts(&server).await, 1);
+}
+
+#[tokio::test]
+async fn an_unreadable_submission_history_prevents_submission() {
+    let (server, f, run_id) =
+        submittable(ResponseTemplate::new(200).set_body_raw(SCORE, "application/json")).await;
+    let approval = approve(&f, &run_id, None);
+    f.store.faults().arm("list-submissions");
+    let outcome = send(&f, &run_id, &approval).await;
+    assert!(
+        matches!(outcome, Err(SubmissionError::Store(StoreError::Io(_)))),
+        "{outcome:?}"
+    );
+    assert_eq!(posts(&server).await, 0);
+    // Resuming is refused too: "no submissions" cannot be established.
+    assert!(run(&f, &run_id).await.is_err());
+}
+
+#[tokio::test]
+async fn no_post_without_a_durable_pending_record() {
+    let (server, f, run_id) =
+        submittable(ResponseTemplate::new(200).set_body_raw(SCORE, "application/json")).await;
+    let approval = approve(&f, &run_id, None);
+    f.store.faults().arm("submission-create");
+    let outcome = send(&f, &run_id, &approval).await;
+    assert!(
+        matches!(outcome, Err(SubmissionError::Store(_))),
+        "{outcome:?}"
+    );
+    assert_eq!(posts(&server).await, 0);
+    assert!(
+        f.store
+            .load_submissions(&run_id)
+            .expect("history")
+            .is_empty()
+    );
+}
+
+/// The POST happened but its outcome could not be written: the operator is
+/// told what the server said, and the durable Pending record keeps the
+/// attempt visible (and blocking) as unknown.
+#[tokio::test]
+async fn a_lost_outcome_write_keeps_the_attempt_pending_and_reports_it() {
+    let (server, f, run_id) =
+        submittable(ResponseTemplate::new(200).set_body_raw(SCORE, "application/json")).await;
+    let approval = approve(&f, &run_id, None);
+    f.store.faults().arm("submission-update");
+    let outcome = send(&f, &run_id, &approval).await;
+    match &outcome {
+        Err(SubmissionError::OutcomeNotRecorded {
+            sequence: 1,
+            state: SubmissionState::Succeeded,
+            outcome,
+            ..
+        }) => assert!(outcome.contains("score 5"), "{outcome}"),
+        other => panic!("{other:?}"),
+    }
+    f.store.faults().disarm("submission-update");
+    let history = f.store.load_submissions(&run_id).expect("history");
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].state, SubmissionState::Pending);
+    let again = send(&f, &run_id, &approve(&f, &run_id, None)).await;
+    assert!(matches!(
+        again,
+        Err(SubmissionError::AlreadySubmitted { .. })
+    ));
+    assert_eq!(posts(&server).await, 1);
+}
+
+/// Only the 4xx responses the API documents for invalid input prove that
+/// nothing was recorded; a proxy's 429 does not.
+#[tokio::test]
+async fn an_undocumented_client_error_is_uncertain() {
+    let (_server, f, run_id) =
+        submittable(ResponseTemplate::new(429).set_body_string("slow down")).await;
+    let outcome = send(&f, &run_id, &approve(&f, &run_id, None)).await;
+    assert!(
+        matches!(outcome, Err(SubmissionError::Uncertain(_))),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        f.store
+            .load_submission(&run_id)
+            .expect("load")
+            .expect("record")
+            .state,
+        SubmissionState::Uncertain
+    );
+}
+
+// ------------------------------------------------- second review: R2-P2-05
+
+#[tokio::test]
+async fn a_secondary_service_price_change_is_a_different_experiment() {
+    let server = scoring_api().await;
+    let model = MockCompletionModel::from_turns([MockTurn::text("FINAL ANSWER: a")]);
+    let priced = |price| Limits {
+        service_prices: gaia_agent::config::ServicePrices {
+            search: Some(price),
+            ..Default::default()
+        },
+        ..limits()
+    };
+    let dir = Arc::new(tempfile::tempdir().expect("tempdir"));
+    let handle = || ModelHandle::custom(model.clone(), "mock/model");
+    let f = evaluator_for(&dir, &server, handle(), public_services(priced(0.01)));
+    let run_id = create(&f, vec![question("task-a", "q"), question("task-c", "q")]);
+    run(&f, &run_id).await.expect("runs");
+    let changed = evaluator_for(&dir, &server, handle(), public_services(priced(0.02)));
+    match run(&changed, &run_id).await {
+        Err(EvalError::IncompatibleExperiment { differences, .. }) => {
+            assert_eq!(differences, vec!["prices".to_owned()]);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Every attempt records the build that ran it, and the submission
+/// candidate names the build contents its answers came from.
+#[tokio::test]
+async fn attempts_and_candidates_carry_build_provenance() {
+    let (_server, f, run_id) =
+        submittable(ResponseTemplate::new(200).set_body_raw(SCORE, "application/json")).await;
+    let result = f
+        .store
+        .load_result(&run_id, "task-a")
+        .expect("load")
+        .expect("saved");
+    let provenance = result.provenance.expect("recorded");
+    assert_eq!(
+        provenance.source_sha256,
+        gaia_agent::eval::experiment::SOURCE_SHA256
+    );
+    assert_eq!(provenance.source_sha256.len(), 64);
+    assert_eq!(
+        provenance.experiment_fingerprint,
+        f.evaluator.experiment.fingerprint
+    );
+    let candidate = submission::prepare(&f.store, &run_id, USER, CODE_URL).expect("candidate");
+    assert_eq!(
+        candidate.source_sha256s,
+        vec![gaia_agent::eval::experiment::SOURCE_SHA256.to_owned()]
+    );
+    let start = f
+        .store
+        .load_starts(&run_id, "task-a")
+        .expect("starts")
+        .pop()
+        .expect("start");
+    assert_eq!(
+        start.source_sha256.as_deref(),
+        Some(provenance.source_sha256.as_str())
+    );
 }

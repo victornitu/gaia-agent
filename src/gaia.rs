@@ -206,7 +206,8 @@ impl GaiaClient {
     /// | Outcome | Error | Could the leaderboard have changed? |
     /// | --- | --- | --- |
     /// | connection never established | [`GaiaError::NotSent`] | no |
-    /// | 4xx (validation, unknown task, rate limit) | [`GaiaError::Status`] | no, per the API contract |
+    /// | 400, 404, 422 (documented for invalid input) | [`GaiaError::Status`] | no, per the API contract |
+    /// | other 4xx (proxy 401/403, 408, 429, ...) | [`GaiaError::Status`], treated as uncertain by `submission` | maybe |
     /// | timeout, connection lost after sending | [`GaiaError::Uncertain`] | maybe |
     /// | 5xx (the API documents 500 for "failed to update dataset") | [`GaiaError::Uncertain`] | maybe |
     /// | 2xx with an unreadable body, or 3xx | [`GaiaError::Uncertain`] | maybe |

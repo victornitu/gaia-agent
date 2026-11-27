@@ -372,6 +372,43 @@ async fn an_answer_containing_a_secret_is_quarantined() {
     assert!(!persisted.contains(secret), "{persisted}");
 }
 
+/// Second-review redaction check: a protected value the model puts into a
+/// search query or a URL is redacted in the recorded sources and the trace,
+/// and a provider error that echoes it is redacted in the result's error.
+#[tokio::test]
+async fn protected_values_in_queries_urls_and_errors_are_redacted() {
+    let secret = "synthetic-secret-value-9876543210";
+    let search = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"results": []})))
+        .mount(&search)
+        .await;
+    let pages = MockServer::start().await;
+    let model = MockCompletionModel::from_turns([
+        MockTurn::tool_call(
+            "1",
+            "web_search",
+            json!({ "query": format!("lookup {secret}") }),
+        ),
+        MockTurn::tool_call(
+            "2",
+            "fetch_url",
+            json!({ "url": format!("{}/page?token={secret}", pages.uri()) }),
+        ),
+        MockTurn::error(format!("upstream rejected key {secret}")),
+    ]);
+    let http = private_http(IntegrityPolicy::default());
+    let agent = agent_with(
+        gaia_agent::agent::ModelHandle::custom(model.clone(), "mock/model"),
+        services(http.clone(), Some(tavily(&search, http)), mock_limits()),
+        Redactor::new([secret.to_owned()]),
+    );
+    let result = agent.solve(&question("t", "q"), None).await;
+    assert!(!result.sources.is_empty(), "{:?}", result.trace);
+    let persisted = serde_json::to_string(&result).expect("json");
+    assert!(!persisted.contains(secret), "{persisted}");
+}
+
 /// Timeouts and policy checks apply to the HTTP client the evaluator
 /// uses, not only to tests' clients.
 #[test]

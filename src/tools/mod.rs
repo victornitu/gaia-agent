@@ -156,8 +156,9 @@ pub struct TaskContext {
     pub question: String,
     /// The task's absolute deadline; long-running tools stop by it.
     pub deadline: Option<std::time::Instant>,
-    /// Secondary-service calls made and allowed for this task.
-    pub meter: crate::agent::budget::ServiceMeter,
+    /// The task's spend authority: every secondary-service call is admitted
+    /// here, against the same ledger as the model requests.
+    pub ledger: Arc<crate::agent::budget::TaskLedger>,
     /// Every external source the tools read, for contamination review.
     pub sources: std::sync::Mutex<Vec<Source>>,
 }
@@ -174,7 +175,7 @@ impl TaskContext {
     pub fn new(
         question: &str,
         attachment: Option<attachment::LoadedAttachment>,
-        limits: &Limits,
+        ledger: Arc<crate::agent::budget::TaskLedger>,
         deadline: Option<std::time::Instant>,
     ) -> Self {
         Self {
@@ -182,7 +183,7 @@ impl TaskContext {
             pages: text::PageCache::default(),
             question: question.to_owned(),
             deadline,
-            meter: crate::agent::budget::ServiceMeter::new(limits),
+            ledger,
             sources: std::sync::Mutex::default(),
         }
     }

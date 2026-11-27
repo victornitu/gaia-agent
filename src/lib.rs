@@ -9,6 +9,7 @@ pub mod eval;
 pub mod gaia;
 pub mod integrity;
 pub mod net;
+pub mod provenance;
 pub mod redact;
 pub mod sandbox;
 pub mod services;
