@@ -9,6 +9,7 @@ What *has* been verified:
 - The scoring API serves 20 Level 1 questions (live `GET /questions`, 2026-11-26).
 - The whole pipeline, end to end, with scripted and mock-served models: questions, attachments, tools, the task ledger, durable attempt starts, crash recovery, resume, candidate, submission against a mock ([11](11-testing.md)).
 - The real Anthropic wire format against a mock server, priced from the catalog.
+- Manually, by the operator (2026-11-27): basic completion through their LiteLLM gateway with `global.anthropic.claude-sonnet-5-5` over Chat Completions, Responses and Anthropic Messages (curl, outside this application). Tool calling, vision, caching and reasoning through the gateway are **not** verified yet.
 - Live, without credentials (`gaia-agent smoke`, 2026-11-27): public page retrieval (example.com) and a historical Wikipedia revision; the offline calculator, chess, document and Python checks.
 
 ## Readiness
@@ -36,6 +37,10 @@ Each stage starts only when the stage before it passed, and uses only capabiliti
 ### Stage A — offline verification (done)
 
 `scripts/check.sh` (all gates) and the Linux container suite: see [11](11-testing.md#second-review-baseline). No cost.
+
+### Stage B′ — core live model through an inference gateway
+
+With a gateway (see [20 §D](20-inference-gateways-and-api-protocols.md#d-litellm-integration-tutorial)), run stage B once per protocol with `--strict`, starting with `AGENT_PROTOCOL=openai-chat`. Record each smoke report's `protocol`, outcome, tokens and estimated cost in the results table. Use a separate run label per protocol: the experiment identity keeps them apart.
 
 ### Stage B — core live model (needs `ANTHROPIC_API_KEY` and an envelope)
 

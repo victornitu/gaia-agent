@@ -1,6 +1,6 @@
 # ADR-0003 — Model provider strategy
 
-- **Status:** Accepted
+- **Status:** Accepted; extended by [ADR-0016](0016-model-identity-and-transport.md) (custom endpoints and protocols, operator metadata)
 - **Context:** The runtime must not depend on Claude Code. Credentials are unknown in advance.
 - **Decision:** `AGENT_MODEL=vendor/model`, connected through `rig::catalog::Catalog::connect_with`, with the key read by our `Config` and passed explicitly. The default is `anthropic/claude-sonnet-5-5` ($2/$10 per M tokens). Haiku 5.5 is the economical option and Opus 5.5 the strongest reference. The catalog supplies tool and vision capability checks and the prices for cost estimates.
 - **Alternatives:** Hard-code the Anthropic client; let Rig read keys from the environment.

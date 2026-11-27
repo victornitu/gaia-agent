@@ -142,3 +142,24 @@ A worktree of `e6287bd` in the session scratchpad got a throwaway test file with
 ### Outcome
 
 All second-review findings are resolved or documented ([19](19-second-independent-review.md)). 215 tests pass, with none skipped, on macOS arm64 and in a Linux arm64 container; amd64 results are in [11](11-testing.md#second-review-baseline). Still no live model run, deployment or submission: those need credentials and the owner's approval.
+
+## 2026-11-27 — Configurable endpoints and standard protocols
+
+**Goal:** reach models through inference gateways (LiteLLM first) over OpenAI Chat Completions, OpenAI Responses or Anthropic Messages, keeping the model's identity separate from its transport ([ADR-0016](adr/0016-model-identity-and-transport.md), [20](20-inference-gateways-and-api-protocols.md)).
+
+### What the Rig source settled
+
+- `ConnectOptions` overrides the family and base URL but not the OpenAI route or the model id. `ProviderConfig::completion_model(id, http, facts)` does both, using Rig's own clients, so no parallel HTTP client and no Rig upgrade were needed.
+- Bound `ModelFacts` apply only when vendor and id match. Passing Claude's spec to an OpenAI-protocol wire is therefore harmless.
+- The two families expect different base URLs (`.../v1` for OpenAI, the root for Anthropic). One `ApiRoot` normalization serves both.
+- `rig-reqwest`'s shared client strips `x-api-key` as well as `Authorization` on cross-origin redirects.
+
+### Bugs found on the way (pre-existing)
+
+- The vendor key was never copied into `ModelConfig` (`api_key: None`), so the model could not connect outside tests that built the configuration by hand. No live run had ever exercised `Config::from_env` → `connect`.
+- The default prompt-cache option (short retention) made Rig refuse every request for `openai/gpt-5.5`, which only keeps a 24-hour cache. Found by the new direct-OpenAI regression test.
+- With a non-vision model, the prompt still said an image "is included with this message".
+
+### Outcome
+
+245 tests pass (215 before; 17 new protocol tests in `tests/gateway.rs`, 13 new unit tests). Still no live inference from this session: the operator runs the documented `smoke --strict` commands with their own credential.

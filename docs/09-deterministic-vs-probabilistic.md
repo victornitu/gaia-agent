@@ -100,3 +100,7 @@ Determinism makes such errors *reproducible and testable*, but only if you test 
 - Remembering what Wikipedia said in 2022 (it cannot; it must read the revision).
 - Deciding whether it may fetch an internal URL or the scoring API, whether to keep going after 30 tool calls, or whether to submit.
 - Deciding whether a source is benchmark material it should not read: the model is told, and the code enforces what it can recognise.
+
+## Transport is deterministic configuration; behaviour through it is not
+
+Which protocol, endpoint, remote model id, credential, capabilities and prices apply is decided by validated configuration before any request (`src/inference.rs`, `ModelProfile`). Nothing about it is chosen by the model or adjusted at run time: no protocol fallback, no retry with different parameters, no automatic routing. What remains probabilistic is how a given model **behaves** through a given protocol and gateway: whether it emits typed tool calls, follows the answer format, or uses the tool results. That is why a protocol or endpoint change is a different experiment (the identity records it), and why capability claims are assertions until `smoke --strict` has observed them. See [20 §G](20-inference-gateways-and-api-protocols.md#g-comparative-experiments).

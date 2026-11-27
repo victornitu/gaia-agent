@@ -32,7 +32,7 @@ flowchart LR
     Agent --> Tools[Typed Rig tools]
     Eval --> Store[(Run store<br/>JSON files)]
   end
-  Agent -->|Rig catalog| LLM[(Model provider)]
+  Agent -->|Rig: catalog provider, or<br/>Chat Completions / Responses /<br/>Anthropic Messages endpoint| LLM[(Model provider<br/>or inference gateway)]
   Tools -->|SafeHttp: public IPs only| Web2[(Web, Wikipedia,<br/>search API)]
   Tools --> Sandbox[WASI CPython<br/>in wasmtime]
   Eval --> GAIA[(Scoring API)]
@@ -63,11 +63,26 @@ scripts/check.sh                  # every offline quality gate (no credentials, 
 cargo run -- smoke --capability calculator --capability python   # free offline capability checks
 ```
 
+## Model endpoints
+
+By default the model is reached through Rig's catalog: `AGENT_MODEL=anthropic/claude-sonnet-5-5` plus `ANTHROPIC_API_KEY`. To reach it through an inference gateway (LiteLLM, vLLM, Ollama, an enterprise gateway), keep the same canonical identity and add a transport:
+
+```dotenv
+AGENT_MODEL=anthropic/claude-sonnet-5-5          # what the model is (metadata, capabilities)
+AGENT_PROTOCOL=openai-chat                       # openai-chat | openai-responses | anthropic-messages
+AGENT_BASE_URL=http://127.0.0.1:4000             # API root; /v1 is added per protocol
+AGENT_REMOTE_MODEL_ID=global.anthropic.claude-sonnet-5-5   # sent verbatim
+AGENT_MODEL_PRICING=catalog                      # or AGENT_MODEL_*_USD_PER_MTOK
+# export AGENT_API_KEY=...                       # the gateway's own credential
+```
+
+Vendor keys are never sent to a custom endpoint, the gateway key is used for nothing else, and there is no fallback between protocols or endpoints. See [docs/20](docs/20-inference-gateways-and-api-protocols.md) for the protocols, a LiteLLM tutorial and troubleshooting.
+
 ## CLI
 
 | Command | Purpose |
 | --- | --- |
-| `doctor` | Readiness report: credentials (presence only), model capabilities and price, tools, API reachability |
+| `doctor` | Readiness report: canonical model, protocol, endpoint, remote model id, credential source (presence only), capabilities and limits with their sources, pricing source, tools, API reachability. Contacts no model |
 | `questions [--random] [--json]` | List questions |
 | `solve --task-id ID \| --random` | Solve one question; saved as a one-task run |
 | `evaluate --limit N \| --all \| --task-id ID…` | Batch run with concurrency, cost budget and Ctrl-C cancellation |
@@ -76,7 +91,7 @@ cargo run -- smoke --capability calculator --capability python   # free offline 
 | `results --run-id RUN [--task-id ID] [--json]` | Summary table, or one task's full trace |
 | `submit --run-id RUN [--dry-run]` | Prepare and show the candidate and its digest (the default; nothing is sent) |
 | `submit --run-id RUN --confirm --candidate DIGEST` | Send exactly that candidate once, after you type your username to confirm |
-| `smoke --capability NAME… [--max-cost-usd USD]` | Check capabilities one at a time on synthetic inputs (no GAIA questions); paid checks only within the envelope |
+| `smoke --capability NAME… [--max-cost-usd USD] [--strict]` | Check capabilities one at a time on synthetic inputs (no GAIA questions); paid checks only within the envelope; `--strict` exits non-zero unless every requested check passed |
 | `serve` | Start the web app on `BIND_ADDR` |
 
 Each command has full examples in [docs/08-evaluation-framework.md](docs/08-evaluation-framework.md).
@@ -108,7 +123,7 @@ The agent answers every question with its configured model and tools at runtime.
 
 ## Documentation
 
-The documentation is written as a self-contained course on building agents with Rig. Suggested reading order: 14 (the learning guide), then 02, 03, 09, 05, 04, then the rest as needed. For the independent reviews and what they changed: 18 (lessons, including A–H from the second review), then 19 (second-review tracker), 17 (first-review tracker), and the revised 09 (guarantee register).
+The documentation is written as a self-contained course on building agents with Rig. Suggested reading order: 14 (the learning guide), then 02, 03, 09, 05, 04, then the rest as needed. For model endpoints and API protocols: 20, then 03 §13 and 06. For the independent reviews and what they changed: 18 (lessons, including A–H from the second review), then 19 (second-review tracker), 17 (first-review tracker), and the revised 09 (guarantee register).
 
 | # | Document |
 | --- | --- |
@@ -132,6 +147,7 @@ The documentation is written as a self-contained course on building agents with 
 | 17 | [Independent review and remediation (tracker)](docs/17-independent-review-and-remediation.md) |
 | 18 | [Lessons from the independent reviews](docs/18-lessons-from-independent-review.md) |
 | 19 | [Second independent review (tracker)](docs/19-second-independent-review.md) |
+| 20 | [Inference gateways and API protocols](docs/20-inference-gateways-and-api-protocols.md) |
 | ADR | [Architecture decision records](docs/adr/) |
 
 ## License

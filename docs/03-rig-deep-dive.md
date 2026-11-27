@@ -179,3 +179,27 @@ let text = model.call(TranscriptionRequestBuilder::new(bytes).filename(Some(name
 | Usage counting, list-price cost | ✓ | per-task and per-run sums, budget enforcement |
 | Answer extraction and normalisation | — | ✓ |
 | Persistence, evaluation, submission, web, auth, sandbox, SSRF | — | ✓ |
+
+## 13. Custom endpoints: `ProviderConfig` instead of the catalog
+
+`Catalog::connect_with` reaches a model at its vendor's endpoint. `ConnectOptions` can change the protocol **family** (`.format(Format::Anthropic)`) and the **base URL**. Verified in the 0.47.1 source (`providers/registry.rs`), it cannot choose the OpenAI **route** (Chat Completions vs Responses) or send a model id other than the reference's. For a gateway alias such as `global.anthropic.claude-sonnet-5-5` over Chat Completions, endpoint mode builds the configuration explicitly:
+
+```rust
+// src/agent/model.rs::connect_endpoint (abridged)
+let mut config = openai::OpenAIConfig::new(key)
+    .with_base_url("http://127.0.0.1:4000/v1")
+    .with_route(openai::Route::Chat);              // or Route::Responses
+let model: DynModel<Completion> = ProviderConfig::OpenAi(config)
+    .completion_model("global.anthropic.claude-sonnet-5-5",   // verbatim
+                      Transport::default().shared().unwrap(), // rig-reqwest's shared client
+                      ModelFacts::new(claude_spec));          // canonical facts
+```
+
+The Anthropic variant uses `AnthropicConfig::with_key(&dialect, key)`, with `dialect = ANTHROPIC` and `Quirks::gateway()`. Four facts were read in the source and are relied on:
+
+- `ModelFacts::for_model(vendor, id)` applies bound facts only when vendor **and** id match, so canonical facts never leak into another protocol's encoding.
+- `Usage` is normalized: input includes cache reads and writes, and output includes reasoning.
+- Unsupported generation options fail the request (`OnUnsupported::Error` is the default).
+- The shared client drops every credential header on a cross-origin redirect.
+
+The full walkthrough, with the wire formats Rig sends, is [20-inference-gateways-and-api-protocols](20-inference-gateways-and-api-protocols.md).

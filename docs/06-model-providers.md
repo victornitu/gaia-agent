@@ -2,7 +2,7 @@
 
 ## Selecting a model
 
-`AGENT_MODEL` is a Rig catalog reference, `vendor/model`. The key is read from the vendor's variable:
+`AGENT_MODEL` is the model's **canonical identity**, a Rig catalog reference `vendor/model`. By default (catalog mode) it also chooses how the model is reached, and the key is read from the vendor's variable, the first set of those Rig's registry names for the vendor (`ProviderId::api_key_envs`):
 
 | Vendor | Example reference | Key variable |
 | --- | --- | --- |
@@ -11,11 +11,17 @@
 | OpenRouter | `openrouter/<model>` | `OPENROUTER_API_KEY` |
 | Groq, Mistral | `groq/...`, `mistral/...` | `GROQ_API_KEY`, `MISTRAL_API_KEY` |
 
+To reach the same model through an inference gateway or a self-hosted server, set `AGENT_PROTOCOL` (`openai-chat`, `openai-responses`, `anthropic-messages`), `AGENT_BASE_URL`, `AGENT_REMOTE_MODEL_ID` and `AGENT_API_KEY`. See [20-inference-gateways-and-api-protocols](20-inference-gateways-and-api-protocols.md). Vendor keys are not read in that mode.
+
+**Fixed while adding endpoints (2026-11-27):** the vendor key was never actually copied into the model configuration (`api_key: None`), so `ModelHandle::connect` could not connect outside the tests, which built the configuration by hand. Catalog mode now reads it. In addition, the default prompt-cache request (short retention) was refused by Rig for `openai/gpt-5.5`, whose catalog entry lists only 24-hour retention. The agent now requests a retention the catalog lists.
+
 No provider has been called live during development (no credentials were available). Only the catalog lookup and key handling were exercised; the agent logic was tested against Rig's mock model. All vendors share the same `Catalog::connect_with` code path. Gemini is used for video only, through `GEMINI_API_KEY`.
 
 `doctor` checks that the key is present, the model is in the catalog, it **supports tool calling** (otherwise it is refused at connect time) and whether it accepts images (if not, image attachments are described in text instead of attached).
 
 ## Prices used for estimates
+
+The effective price has a recorded **source**: the operator's `AGENT_MODEL_*_USD_PER_MTOK` (including an explicit zero); the catalog list price (catalog mode); the catalog list price *assumed* for a custom endpoint (`AGENT_MODEL_PRICING=catalog`); or unknown. A custom endpoint never inherits catalog prices silently, because a gateway's charges are not the catalog's. Unknown prices are refused while a cost cap is set under `UNKNOWN_COST_POLICY=refuse`.
 
 These are Rig's built-in catalog prices (a models.dev snapshot, 2026-11-23), in USD per million tokens. They are list prices, not invoices: batch discounts, long-context tiers and provider-hosted tool fees are excluded.
 
@@ -45,8 +51,9 @@ The default `MAX_COST_USD_PER_RUN=10` therefore lets one full Sonnet run finish,
 
 | Requirement | If missing |
 | --- | --- |
-| Tool calling | `ModelError::NoToolSupport` at connect time |
-| Image input | The image is described in the prompt as an attachment; `read_attachment` returns the image anyway (the provider may reject it) |
+| Tool calling | `ModelError::NoToolSupport` (catalog or operator says no) or `ToolSupportUnknown` (nobody says) at connect time |
+| Image input | Unsupported **or unknown**: the image is withheld and the prompt says it is not included (it no longer claims it is); `read_attachment` returns the image anyway (the provider may reject it) |
+| Output capacity | `AGENT_MAX_OUTPUT_TOKENS` above the known capacity is refused at connect time |
 | Search key | `web_search` is not registered; the prompt lists only the available tools |
 | Transcription key | `read_attachment` on audio returns "audio transcription is not configured" |
 | Gemini key | `youtube_video` returns metadata and a note |

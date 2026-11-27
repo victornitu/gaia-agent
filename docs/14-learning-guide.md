@@ -260,3 +260,16 @@ cargo run -- smoke --capability calculator --capability chess --capability pytho
 **Exercise:** in `TaskLedger::acquire`, remove `state.answer_reserve_usd` from the comparison and run `cargo test --test ledger`. Which test fails, and what would have happened in a real task?
 
 **Check yourself:** the crash test kills its child with `SIGKILL` instead of cancelling a future. What could an `async` cancellation have hidden?
+
+## 18. Reaching a model through a gateway
+
+**Goal:** understand the difference between a model, a protocol, a gateway and a deployed model id, and how Rig lets you choose each one.
+
+1. Read [20 §A](20-inference-gateways-and-api-protocols.md#a-inference-gateway-architecture) and draw the four boxes for your own setup.
+2. Read `src/inference.rs`: protocols are an enum, the base URL is normalized once (`ApiRoot`), and endpoint mode never reads vendor keys.
+3. Read `src/agent/model.rs::connect_endpoint` beside `rig-core`'s `ProviderConfig::completion_model`, and see why `ConnectOptions` alone was not enough ([03 §13](03-rig-deep-dive.md#13-custom-endpoints-providerconfig-instead-of-the-catalog)).
+4. Run `cargo test --test gateway -- --nocapture` and compare the three protocols' requests with [20 §C](20-inference-gateways-and-api-protocols.md#c-the-three-api-protocols): the same tool exchange in three shapes.
+5. Set `AGENT_PROTOCOL=openai-chat` with a fake key and run `doctor`. Every line says where a fact came from, and nothing is contacted.
+6. With authorisation, run `smoke --strict` once per protocol and compare tokens and latency.
+
+**Lesson:** identity and transport are different axes. Keep them in different variables, record both in the experiment, and verify each optional feature where it will actually be used.

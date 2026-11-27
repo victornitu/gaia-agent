@@ -95,3 +95,16 @@ This is **not done**; every step needs you.
 6. Open `https://victornitu-final-assignment-template.hf.space`, sign in, and check that the dashboard shows all ✓.
 7. Set `AGENT_CODE_URL=https://huggingface.co/spaces/victornitu/Final_Assignment_Template/tree/<commit>` to the commit that produced the run (the dry run prints it and warns otherwise), so the link shows exactly the evaluated code. Then submit one reviewed run: from the web Submission page (it shows the candidate digest your approval binds to), or `cargo run -- submit --run-id <RUN_ID> --confirm --candidate <DIGEST>` with the digest printed by the dry run. Record the server's response verbatim in [13-benchmark-results](13-benchmark-results.md).
 8. Keep the Space public, as the course requires.
+
+## Inference gateways and containers
+
+A custom inference endpoint (`AGENT_PROTOCOL`, `AGENT_BASE_URL`, ...) is configured like any other variable, and `AGENT_API_KEY` as a secret. Networking constraints:
+
+- Inside a container, `127.0.0.1` is the container itself. On macOS Docker Desktop use `http://host.docker.internal:4000` (non-loopback, so HTTPS or `AGENT_ALLOW_PLAINTEXT_HTTP=true` on a trusted machine). On Linux use `--network host`, or `--add-host=host.docker.internal:host-gateway`.
+- A hosted Hugging Face Space cannot reach a developer machine's loopback or private network. Do not expose a private gateway publicly to make that work. Run gateway experiments locally; the Space uses a direct provider or an organisation's properly authenticated public gateway.
+
+```bash
+docker run --rm --network host --env-file .env -e AGENT_API_KEY gaia-agent:check gaia-agent doctor   # Linux
+```
+
+Details: [20 §F](20-inference-gateways-and-api-protocols.md#f-troubleshooting).

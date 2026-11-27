@@ -25,10 +25,20 @@ Updated after the [first](17-independent-review-and-remediation.md) and [second]
 | Live checks | `smoke` checks for the model, search, transcription and video have not been run (no credentials) |
 | Calculator | A closed arithmetic language: no variables, units or symbolic algebra (use `run_python`) |
 | Providers | Only Anthropic is the intended default; other vendors share the same code path but are untested |
+| Inference gateways | Three protocols implemented and mock-tested; through the operator's LiteLLM gateway only basic completion has been verified (manually). Tool calling, vision, caching, reasoning and usage reporting through it are unverified until `smoke --strict` runs |
+| Protocol coverage | Only OpenAI Chat Completions, OpenAI Responses and Anthropic Messages in endpoint mode; servers whose OpenAI API is not under `{root}/v1` are outside the base-URL convention; no streaming |
+| Model metadata | Operator assertions are not verified automatically; there is no machine-readable "verified" metadata source; `/v1/models` is not read by the application |
+| Gateway pricing | Estimates use operator or assumed catalog prices; gateway markups, discounts and upstream billing are invisible to the application |
+| Context limits | The model's input capacity is reported and recorded, but not enforced before a request (the provider rejects oversize requests) |
+| Hosted gateways | A Hugging Face Space cannot reach a local gateway |
 | Auth | Live OIDC against huggingface.co is untested (tested against a mock provider) |
 | Licensing | Resolved: permissive dependencies only; three crates declare MIT without publishing a licence text (standard text used, labelled). Not legal advice |
 
 ## Roadmap
+
+- Run `smoke --strict` through the gateway for each protocol, then experiments A and B ([20 §G](20-inference-gateways-and-api-protocols.md#g-comparative-experiments)).
+- Optional: an opt-in `doctor --discover` reading `/v1/models` (advisory only).
+- Record-and-replay (`rig-cassette`) of real gateway exchanges as regression fixtures.
 
 1. **Run the benchmark** (owner): stages B–G in [13-benchmark-results](13-benchmark-results.md); then turn attention to answer quality.
 2. **Native amd64 CI run** of `scripts/check.sh` (procedure in [11](11-testing.md#native-amd64-validation-procedure)).

@@ -4,7 +4,7 @@
 | --- | --- | --- |
 | [0001](0001-rig-as-agent-framework.md) | Rig 0.47.1 (facade crate, pinned exactly) | Accepted |
 | [0002](0002-single-agent.md) | One agent with tools, not multi-agent | Accepted |
-| [0003](0003-model-provider-strategy.md) | Model as configuration through Rig's catalog | Accepted |
+| [0003](0003-model-provider-strategy.md) | Model as configuration through Rig's catalog | Accepted (extended by 0016) |
 | [0004](0004-tool-design.md) | Typed, bounded, per-task tools | Accepted |
 | [0005](0005-answer-formatting.md) | GAIA text protocol + deterministic, line-oriented extraction | Accepted (amended 2026-11-26) |
 | [0006](0006-evaluation-persistence.md) | JSON files per run; attempt history as the only authority; durable writes; run locks | Accepted (amended 2026-11-26, 2026-11-27) |
@@ -17,3 +17,4 @@
 | [0013](0013-benchmark-integrity-policy.md) | Benchmark integrity: instruction, enforcement, evidence | Accepted |
 | [0014](0014-experiment-identity.md) | Experiment identity (prices, build-content digest) and append-only attempt history | Accepted (amended 2026-11-27) |
 | [0015](0015-permissive-dependency-licensing.md) | Apache-2.0 with permissive dependencies only; generated notices | Accepted |
+| [0016](0016-model-identity-and-transport.md) | Model identity separate from transport: protocol, endpoint, remote id, credential, operator metadata | Accepted |
