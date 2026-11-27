@@ -29,7 +29,8 @@ Updated after the [first](17-independent-review-and-remediation.md) and [second]
 | Protocol coverage | Only OpenAI Chat Completions, OpenAI Responses and Anthropic Messages in endpoint mode; servers whose OpenAI API is not under `{root}/v1` are outside the base-URL convention; no streaming |
 | Model metadata | Operator assertions are not verified automatically; there is no machine-readable "verified" metadata source; `/v1/models` is not read by the application |
 | Gateway pricing | Estimates use operator or assumed catalog prices; gateway markups, discounts and upstream billing are invisible to the application |
-| Context limits | The model's input capacity is reported and recorded, but not enforced before a request (the provider rejects oversize requests) |
+| Context limits | Input capacity and context window are checked before each request, by **estimate** (4 characters per token, a fixed 1,600 tokens per image, a 4,000-token allowance for preamble and tools before the first response); a provider may still reject a request the estimate admitted, or the estimate may refuse one that would fit. No compaction: a long task on a small model stops with a recorded reason |
+| Redirects | Inference follows no redirect at all; a gateway behind a redirecting load balancer must be configured with its final URL. Secondary services (transcription, video) still use Rig's shared client, which strips credentials but replays bodies on 307/308 to the provider's redirect target |
 | Hosted gateways | A Hugging Face Space cannot reach a local gateway |
 | Auth | Live OIDC against huggingface.co is untested (tested against a mock provider) |
 | Licensing | Resolved: permissive dependencies only; three crates declare MIT without publishing a licence text (standard text used, labelled). Not legal advice |

@@ -52,7 +52,8 @@ The default `MAX_COST_USD_PER_RUN=10` therefore lets one full Sonnet run finish,
 | Requirement | If missing |
 | --- | --- |
 | Tool calling | `ModelError::NoToolSupport` (catalog or operator says no) or `ToolSupportUnknown` (nobody says) at connect time |
-| Image input | Unsupported **or unknown**: the image is withheld and the prompt says it is not included (it no longer claims it is); `read_attachment` returns the image anyway (the provider may reject it) |
+| Image input | Unsupported **or unknown**: images are withheld everywhere. The task prompt says so, `read_attachment` and `fetch_url` return a structured note with the file's metadata instead of the image, and the governor refuses any request that would still carry one |
+| Request size | A request whose estimated input exceeds the model's input capacity, or whose input plus requested output exceeds its context window, is not sent; the stop is traced |
 | Output capacity | `AGENT_MAX_OUTPUT_TOKENS` above the known capacity is refused at connect time |
 | Search key | `web_search` is not registered; the prompt lists only the available tools |
 | Transcription key | `read_attachment` on audio returns "audio transcription is not configured" |

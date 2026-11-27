@@ -90,8 +90,8 @@ Vendor keys are never sent to a custom endpoint, the gateway key is used for not
 | `runs` | List saved runs |
 | `results --run-id RUN [--task-id ID] [--json]` | Summary table, or one task's full trace |
 | `submit --run-id RUN [--dry-run]` | Prepare and show the candidate and its digest (the default; nothing is sent) |
-| `submit --run-id RUN --confirm --candidate DIGEST` | Send exactly that candidate once, after you type your username to confirm |
-| `smoke --capability NAME… [--max-cost-usd USD] [--strict]` | Check capabilities one at a time on synthetic inputs (no GAIA questions); paid checks only within the envelope; `--strict` exits non-zero unless every requested check passed |
+| `submit --run-id RUN --confirm --candidate DIGEST` | Send exactly that candidate once, after you type your username to confirm; after a possibly recorded attempt, `--override-previous N --attempt M` authorises exactly attempt M |
+| `smoke --capability NAME… [--max-cost-usd USD] [--strict]` | Check capabilities one at a time on synthetic inputs (no GAIA questions); paid checks only within the envelope; `--strict` exits non-zero unless every requested check passed; `tool-calling` requires a proven round trip (a random code read through a tool) |
 | `serve` | Start the web app on `BIND_ADDR` |
 
 Each command has full examples in [docs/08-evaluation-framework.md](docs/08-evaluation-framework.md).

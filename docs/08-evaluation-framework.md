@@ -56,7 +56,7 @@ cargo run -- questions                       # id, level, [attachment], question
 cargo run -- questions --random --json
 cargo run -- solve --task-id 8e867cd7-cff9-4e6c-867a-ff5ddc2550be   # prints the timeline and answer
 cargo run -- solve --random
-cargo run -- evaluate --limit 3 --label smoke
+cargo run -- evaluate --task-id <A> --task-id <B> --task-id <C> --label smoke-3   # ids chosen by the policy in 13 §F
 cargo run -- evaluate --task-id ID1 --task-id ID2
 cargo run -- evaluate --all --label full
 cargo run -- resume --run-id 20261126T193000Z-a1b2c3
@@ -67,9 +67,10 @@ cargo run -- results --run-id 20261126T193000Z-a1b2c3 --task-id <ID>        # ti
 cargo run -- results --run-id 20261126T193000Z-a1b2c3 --json > run.json      # export
 cargo run -- submit --run-id 20261126T193000Z-a1b2c3                         # dry run: prints the candidate and its digest
 cargo run -- submit --run-id 20261126T193000Z-a1b2c3 --confirm --candidate <DIGEST>   # sends exactly that candidate; type the username
-cargo run -- submit --run-id … --confirm --candidate <DIGEST> --override-previous 1   # only after checking the leaderboard
+cargo run -- submit --run-id … --confirm --candidate <DIGEST> --override-previous 1 --attempt 3   # only after checking the leaderboard; authorises attempt 3 only
 cargo run -- smoke --capability calculator --capability python             # offline checks, free
-cargo run -- smoke --capability all --max-cost-usd 0.25                      # live checks within an envelope
+cargo run -- smoke --capability all --max-cost-usd 0.50                      # live checks within an envelope
+cargo run -- smoke --strict --capability tool-calling --max-cost-usd 0.30     # exit non-zero unless a real tool round trip is proven
 cargo run -- serve                                                            # web app
 ```
 
@@ -96,7 +97,7 @@ See [07-gaia-api](07-gaia-api.md), `src/eval/submission.rs` and [ADR-0012](adr/0
 3. **Acquire.** `submit` takes the run lock, rebuilds the candidate and refuses if the digest changed, then creates `submissions/<n>.json` in state `Pending` with create-exclusive semantics.
 4. **Send once** and record what the outcome proves.
 
-The **whole** submission history decides whether a new attempt needs an override: the blocking attempt is the latest one that may have been recorded (`Pending`, `Succeeded`, `Uncertain`), even if rejected attempts came after it. `--override-previous N` must name exactly that attempt, and it authorises this one request only. An unreadable history, or a `Pending` record that cannot be made durable, means nothing is sent. If the outcome cannot be recorded after the POST, the command reports what the server answered and the attempt stays `Pending` (unknown) on disk. The dry run also prints the evaluated commit and build digest, and warns unless `AGENT_CODE_URL` names that commit (`…/tree/<commit>`).
+The **whole** submission history decides whether a new attempt needs an override: the blocking attempt is the latest one that may have been recorded (`Pending`, `Succeeded`, `Uncertain`), even if rejected attempts came after it. `--override-previous N` must name exactly that attempt, and `--attempt M` the attempt it authorises (the dry run prints both). Once attempt M exists, even if it was rejected, the approval is spent; another exceptional attempt needs a fresh approval against the new history (SUB-P2-01). An unreadable history, or a `Pending` record that cannot be made durable, means nothing is sent. If the outcome cannot be recorded after the POST, the command reports what the server answered and the attempt stays `Pending` (unknown) on disk. The dry run also prints the evaluated commit and build digest, and warns unless `AGENT_CODE_URL` names that commit (`…/tree/<commit>`).
 
 ```mermaid
 stateDiagram-v2

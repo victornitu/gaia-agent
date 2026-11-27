@@ -84,13 +84,25 @@ If either is not configured, record the coverage it costs: about 2 audio and 2 v
 2. the first question with an **attachment whose capability passed** in stages B–E (with only Anthropic and Tavily: a spreadsheet, code or image attachment; not audio);
 3. the first **reasoning or computation** question (no attachment, no link, solvable by calculation or logic).
 
-If Gemini passed stage E, replace (3) with the first **video** question. Record the chosen task ids and the reason for each before running.
+If Gemini passed stage E, replace (3) with the first **video** question. Record the chosen task ids and the reason for each before running. The task ids are recorded with the run (manifest) and in the operator's notes, not in this repository.
+
+Notes for a gateway configuration (2026-11-27):
+
+- **(1) needs web search**: the gateway provides inference only. Configure Tavily or Brave, with `SEARCH_COST_USD_PER_CALL`, and pass `smoke --strict --capability search` first; without it, (1) is not a fair test of the agent.
+- **(2) depends on vision**: in served order, the first attachment question is an image. Choose it only if `smoke --strict --capability vision` passed through the chosen protocol; otherwise the next supported attachment (code or spreadsheet), skipping audio while transcription is off.
+- Do not use `evaluate --limit 3`: the first three served questions are not this selection.
 
 ```bash
-EVAL_CONCURRENCY=1 MAX_COST_USD_PER_RUN=1 MAX_COST_USD_PER_TASK=0.5 \
-  cargo run -- evaluate --task-id <A> --task-id <B> --task-id <C> --label smoke-3
-cargo run -- results --run-id <RUN>                 # table: status, tokens, cost, time
-cargo run -- results --run-id <RUN> --task-id <A>   # one trace: tools, sources, budget stops
+EVAL_CONCURRENCY=1 MAX_COST_USD_PER_RUN=2 MAX_COST_USD_PER_TASK=0.50 \
+  cargo run --release --locked -- evaluate --task-id "$TASK_A" --task-id "$TASK_B" --task-id "$TASK_C" \
+  --label sonnet-gateway-smoke-3
+cargo run --release --locked -- results --run-id <RUN>                  # status, tokens, cost, time per task
+cargo run --release --locked -- results --run-id <RUN> --task-id <A>    # trace: tools, sources, budget stops
+R=$(cargo run -q --release --locked -- results --run-id <RUN> --json)
+echo "$R" | jq '.manifest.experiment | {fingerprint, model, inference, prices}'   # experiment identity
+echo "$R" | jq '.results[] | {task_id, status, answer, model_calls, tool_calls, input_tokens, output_tokens, estimated_cost_usd, accounting, sources}'
+echo "$R" | jq '.results[] | {task_id, stops: [.trace[] | select(.type == "budget_stop") | .reason]}'
+echo "$R" | jq '.summary, (.attempts | length)'                          # totals and attempt history
 ```
 
 Inspect: tool selection, evidence and `sources`, errors, the answer protocol, ledger stops (`BudgetStop` reasons), `accounting` (complete or not, unreported spend), the attempt history (`starts/` and `attempts/` in the run directory), durations and tokens. **Do not submit this run.** A plausible answer is not evidence of accuracy.

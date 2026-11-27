@@ -190,7 +190,13 @@ Rig's `completion::Usage` is normalized across protocols (verified in `anthropic
 3. **Rig catalog** entry of the canonical reference → `MetadataSource::Catalog`.
 4. **Unknown** → `MetadataSource::Unknown`.
 
-Consequences: unknown **tool** support refuses to connect (`ModelError::ToolSupportUnknown`), because the agent requires tools. Unknown **vision** means images are **withheld** and the prompt says so, rather than claiming "it is included with this message". `AGENT_MAX_OUTPUT_TOKENS` above a known output capacity is refused. **Prices**: see section A.
+Consequences:
+
+- Unknown **tool** support refuses to connect (`ModelError::ToolSupportUnknown`), because the agent requires tools.
+- **Vision** that is unknown or unsupported is an execution constraint, not just prompt text (review finding GW-P2-01). Images are withheld from the task message, which says so. Every tool returns a structured note instead of the image (`tools::web::image_output`, the only place tool output becomes an image, for `read_attachment` and `fetch_url`). And the governor refuses any request whose conversation still holds image content (`RequestLimits::images`), including the forced answer.
+- **Input capacity** (`max_input_tokens`) and **context window** (combined input + output) are separate facts. Sonnet's catalog entry lists a 1,000,000-token context window and no input limit; the first version of this code presented the context window as the input limit. The governor checks both before every request (section B.9).
+- `AGENT_MAX_OUTPUT_TOKENS` above a known output capacity is refused.
+- **Prices**: see section A.
 
 ### B.8 Generation options per protocol
 
@@ -204,9 +210,32 @@ The agent sends `max_tokens` (`AGENT_MAX_OUTPUT_TOKENS`), and optionally `temper
 
 Nothing about governance depends on the transport. The `Governor` hook (`src/agent/governor.rs`) sees each request and reply of *any* `DynModel`. It admits each model call against the shared `TaskLedger` (projected cost at the profile's prices, invocation limits, token limits), settles reported usage, and charges the reservation of a request that got no reply. Deadlines, cancellation, durable attempt history and run reservations are unchanged. `tests/gateway.rs::governance_applies_to_custom_endpoints` shows the invocation limit and a cost cap stopping gateway requests.
 
-### B.10 HTTP client and redirects
+**Per-request model capacity (GW-P3-01).** Separate from the task's *cumulative* token budget and from its *cost* budget, each request must fit the model:
 
-Endpoint mode uses Rig's shared reqwest client (`Transport::default().shared()`). Verified in `rig-reqwest 0.47.1`: that client follows a redirect to **another origin** with only harmless headers, stripping `Authorization` **and** `x-api-key`. It follows same-origin redirects with them. `tests/gateway.rs::a_redirect_to_another_origin_carries_no_credential` checks both auth styles. The agent's own `SafeHttp` (for model-directed web research, with SSRF protection) is a different client and is unchanged. The inference endpoint is trusted operator configuration that the model cannot alter, which is why `127.0.0.1` is allowed there and still refused for tools.
+| Limit | What it bounds | Source |
+| --- | --- | --- |
+| Model input capacity | estimated input tokens of one request | `AGENT_MODEL_MAX_INPUT_TOKENS`, else the catalog's `max_input_tokens` |
+| Model context window | estimated input + requested output of one request | `AGENT_MODEL_CONTEXT_WINDOW_TOKENS`, else the catalog's `context_window` |
+| Model output capacity | the configured `AGENT_MAX_OUTPUT_TOKENS` | checked once, at connect time |
+| Task token budget | tokens summed over every request of a task | `AGENT_MAX_TOKENS_PER_TASK` |
+| Cost budgets | estimated USD per task and per run | `MAX_COST_USD_PER_TASK`, `MAX_COST_USD_PER_RUN` |
+
+The estimate reuses the governor's existing projection. After the first response it is the reported input plus output of the previous request plus new tool output; before it, the serialized conversation at 4 characters per token plus a 4,000-token allowance for the preamble and tool schemas. Images count 1,600 tokens each instead of their base64 length. A request that does not fit is **not sent**. The reason is traced (`BudgetStop`), the evidence gathered so far is kept, and the bounded forced answer is attempted only if it fits too. Nothing is truncated, dropped or compacted. This is an estimate: character counts are not tokenizers, provider message overhead and image tokenization differ, and a provider can still reject a request the estimate admitted. With unknown capacity (neither fact known) this check cannot be made, and `doctor` says so. Tests: `tests/gateway.rs::{requests_within_the_model_capacity_are_sent, accumulated_tool_results_can_exceed_the_input_capacity, the_context_window_counts_the_requested_output, model_capacity_is_distinct_from_the_task_token_budget}`.
+
+### B.10 HTTP client and redirects: the endpoint is a destination boundary
+
+**Inference requests follow no redirect** (`src/agent/model.rs::inference_client`), in endpoint and catalog mode. They go through Rig's own reqwest adapter (`rig::http_client::ReqwestClient::from`) around a `reqwest::Client` built with `redirect::Policy::none()`. rig-reqwest keeps a caller's client's redirect policy, turns the 3xx into a non-success error, and does not classify 3xx as retryable. So a redirect is a failed request, reported with its status, and nothing is sent anywhere else, not even to another path on the same server. Configure the real API root.
+
+Why header stripping was not enough (review finding GW-P1-01): the first version used Rig's shared client. On a cross-origin redirect it removes `Authorization` and `x-api-key` (verified in `rig-reqwest`), but on **307 and 308 it re-sends the method and the body**. An inference body is the whole conversation: system prompt, question, tool results, attachments and images. The credential stayed home, the data did not. The test that "proved" safety asserted that the other origin received the requests without credentials.
+
+Four separate properties:
+
+- **Credential confidentiality**: the key is never sent to an unintended destination.
+- **Request-content confidentiality**: the prompt and conversation are never sent to an unintended destination.
+- **Destination authorization**: only the operator-configured endpoint receives inference requests; neither the model nor a server's `Location` header can add another.
+- **Trusted vs untrusted destinations**: the inference endpoint is trusted operator configuration (so `127.0.0.1` is allowed there). Model-directed web requests go through `SafeHttp`, a different client with SSRF protection, which still refuses loopback and private addresses and re-validates every redirect hop.
+
+Tests: `tests/gateway.rs::{redirects_never_carry_requests_to_another_destination, no_redirect_status_is_followed, redirect_failures_are_not_retried, same_origin_redirects_are_not_followed_either}`. They put confidential markers in the prompt and in a tool result, cover every protocol and auth scheme and 301/302/303/307/308, and assert that the other server receives **zero** requests. The main test fails against the previous transport. An HTTPS-to-HTTP downgrade is impossible by construction, since no redirect of any kind is followed; it has no separate TLS test.
 
 ---
 
@@ -383,7 +412,11 @@ In endpoint mode, tool definitions carry no `eager_input_streaming` field (the a
 | Basic completion | mock-tested; **live-verified by the operator (curl)** | mock-tested; **live-verified (curl)** | mock-tested; **live-verified (curl)** |
 | Typed tool call parsed | mock-tested | mock-tested | mock-tested |
 | Tool-result round trip | mock-tested | mock-tested | mock-tested |
-| Image input | mock-tested | mock-tested | mock-tested |
+| Strict smoke round-trip evidence (random challenge) | mock-tested | mock-tested | mock-tested |
+| Image input (task message and tool results) | mock-tested | mock-tested | mock-tested |
+| Images withheld for text-only / unknown vision, every path | mock-tested | mock-tested | mock-tested |
+| No redirect followed (body and key stay at the endpoint) | mock-tested | mock-tested | mock-tested |
+| Request capacity checked before sending | mock-tested | shared governor | shared governor |
 | Usage normalization (cache, reasoning) | mock-tested | reasoning mock-tested | cache mock-tested |
 | Missing / partial usage | mock-tested | implemented (shared accounting) | mock-tested |
 | Reasoning effort | implemented (Rig mapping); not tested here | implemented; not tested here | implemented; not tested here |
@@ -467,30 +500,47 @@ Check: the protocol, the full endpoint URL, the remote id, "AGENT_API_KEY (set),
 ### 11. Synthetic smoke checks (paid, bounded by `--max-cost-usd`)
 
 ```bash
-cargo run --release -- smoke --strict --capability completion --capability tool-calling --max-cost-usd 0.10
-cargo run --release -- smoke --strict --capability vision --max-cost-usd 0.05
+cargo run --release --locked -- smoke --strict --capability completion --capability tool-calling --max-cost-usd 0.30
+cargo run --release --locked -- smoke --strict --capability vision --max-cost-usd 0.20
 ```
 
-`--strict` exits non-zero unless every requested check **passed**. A missing credential, a check skipped for lack of an envelope, an unexpected answer and a reply without usage all fail it. `tool-calling` passes only if the model made a typed calculator call, the result went back in a second turn, the answer was 391, and usage was reported.
+`--strict` exits non-zero unless every requested check **passed**. A missing credential, a check skipped for lack of an envelope, an unexpected answer and a reply without usage all fail it.
+
+`tool-calling` is a **round-trip challenge** (review finding GW-P2-02). The check attaches a generated text file holding a fresh random verification code (`SMK-XXXXXXXXXX`; synthetic, not a secret). It passes only if the trace shows, in order:
+
+1. a typed `read_attachment` call from the model;
+2. its dispatch and successful execution;
+3. a result carrying the code;
+4. a further model response after that result;
+5. the exact code as the answer;
+6. complete usage.
+
+The model cannot know the code without the round trip. The old version passed on the arithmetic answer `391` plus a `calculator` call event, which a capable model can produce without the tool result.
+
+**Why $0.30, when the checks cost a few cents.** The envelope is not an estimate of spend. Each request is *admitted* only if the projected cost of that request and of a possible forced answer fits what is left, and those projections reserve the full `AGENT_MAX_OUTPUT_TOKENS`. At $10/M output, 4,096 tokens reserve about $0.04 per request, twice. A $0.10 envelope can refuse the second request of the round trip before it is sent. Estimated actual spend for both checks is about $0.02–0.05 at Sonnet list prices. The envelope bounds *estimates*, not your invoice.
 
 ### 12. Usage and estimated spend
 
-Each smoke run prints tokens and estimated cost per check and saves a redacted report to `DATA_DIR/smoke/<timestamp>.json`, with `protocol`, `endpoint` and `remote_model_id`:
+Each smoke run prints tokens and estimated cost per check and saves a redacted report to its own file, `DATA_DIR/smoke/<timestamp>-<random>.json` (consecutive runs never overwrite each other). The report includes `protocol`, `endpoint`, `remote_model_id` and, for `tool-calling`, the `evidence` steps:
 
 ```bash
-jq '.[] | {capability, outcome, protocol, input_tokens, output_tokens, estimated_cost_usd}' data/smoke/*.json
+jq '.[] | {capability, outcome, protocol, input_tokens, output_tokens, estimated_cost_usd, evidence}' data/smoke/*.json
 ```
 
 Estimates use **your** prices (`AGENT_MODEL_*_USD_PER_MTOK`) or the assumed catalog ones. Compare them with the gateway's own spend reporting, if it has any.
 
 ### 13. A controlled GAIA evaluation
 
+Not `--limit 3`: the first three questions served are not a representative sample. Choose the task ids **before** running, by the selection policy of [13 §F](13-benchmark-results.md#stage-f--three-question-controlled-evaluation): one web-research question, one attachment question whose capability passed the smoke checks, and one reasoning or computation question. Choose from question text and attachment type only; never look at answers. Web research needs a configured and verified search service (`TAVILY_API_KEY` or `BRAVE_SEARCH_API_KEY`, with its per-call price): the gateway provides inference, not search.
+
 ```bash
-cargo run --release -- evaluate --limit 3 --label "sonnet-via-openai-chat"
-cargo run --release -- results --run-id <id>
+EVAL_CONCURRENCY=1 MAX_COST_USD_PER_RUN=2 MAX_COST_USD_PER_TASK=0.50 \
+  cargo run --release --locked -- evaluate --task-id "$TASK_A" --task-id "$TASK_B" --task-id "$TASK_C" \
+  --label sonnet-gateway-smoke-3
+cargo run --release --locked -- results --run-id <id>
 ```
 
-`MAX_COST_USD_PER_RUN`, `MAX_COST_USD_PER_TASK` and `EVAL_CONCURRENCY=1` bound it. Nothing is submitted: `submit` is a separate, dry-run-by-default command.
+Each running task reserves its full `MAX_COST_USD_PER_TASK` against the run cap until it settles (ADR-0011). With concurrency 1, $2 covers three $0.50 reservations plus spend. Nothing is submitted: `submit` is a separate, dry-run-by-default command.
 
 ---
 
@@ -587,7 +637,8 @@ AGENT_MODEL_OUTPUT_USD_PER_MTOK=12
 | `AGENT_AUTH` | `bearer`, `x-api-key`, `none` | protocol standard (Bearer / x-api-key) | `x-api-key` only for `anthropic-messages`; `none` forbids `AGENT_API_KEY` |
 | `AGENT_ALLOW_PLAINTEXT_HTTP` | bool | `false` | Permits `http://` to a non-loopback host |
 | `AGENT_MODEL_SUPPORTS_TOOLS` / `_IMAGES` | bool | catalog, else unknown | Operator assertion, overrides catalog |
-| `AGENT_MODEL_MAX_INPUT_TOKENS` / `_OUTPUT_TOKENS` | 1..=100000000 | catalog, else unknown | Advertised capacity; output checked against `AGENT_MAX_OUTPUT_TOKENS` |
+| `AGENT_MODEL_MAX_INPUT_TOKENS` / `_OUTPUT_TOKENS` | 1..=100000000 | catalog, else unknown | Advertised capacity; input checked before each request (estimated); output checked against `AGENT_MAX_OUTPUT_TOKENS` at connect |
+| `AGENT_MODEL_CONTEXT_WINDOW_TOKENS` | 1..=100000000 | catalog `context_window`, else unknown | Combined input + requested output, checked before each request (estimated) |
 | `AGENT_MODEL_INPUT_USD_PER_MTOK`, `_OUTPUT_` | 0..=10000 | — | Both or neither |
 | `AGENT_MODEL_CACHE_READ_USD_PER_MTOK`, `_CACHE_WRITE_` | 0..=10000 | unknown | Need input and output prices |
 | `AGENT_MODEL_PRICING` | `auto`, `catalog` | `auto` | `catalog` + explicit prices is an error |
@@ -618,7 +669,9 @@ AGENT_MODEL_OUTPUT_USD_PER_MTOK=12
 | Budget admission refused | A cap below one request's projected cost | Raise `MAX_COST_USD_PER_TASK` or lower `AGENT_MAX_OUTPUT_TOKENS` |
 | Timeouts | Slow upstream, or task deadline | `AGENT_TASK_TIMEOUT_SECS`; transient errors are retried `EVAL_TASK_RETRIES` times with **the same** settings |
 | TLS errors | Private CA for an enterprise gateway | Install the CA in the system trust store (or set `SSL_CERT_FILE`); never disable verification |
-| Redirect loops or lost auth | Gateway redirects to another host | Cross-origin redirects drop credentials by design: configure the final URL directly |
+| Error with status 301/302/303/307/308 | The gateway redirects | Redirects are never followed for inference, because the body would go with them: set `AGENT_BASE_URL` to the final API root |
+| "model input capacity" / "model context window" stop | The estimated request exceeds the model's limits (e.g. a 20,000-token model after long tool results) | A larger model, a lower `AGENT_MAX_OUTPUT_TOKENS`, or correct `AGENT_MODEL_*` limits; nothing is truncated automatically |
+| Image tasks answered "cannot see the image" | Vision unknown or unsupported: images are withheld everywhere | Set `AGENT_MODEL_SUPPORTS_IMAGES=true` only after `smoke --strict --capability vision` passes |
 | "plaintext http:// to the non-loopback host" | `http://` to a LAN host | Use HTTPS, or `AGENT_ALLOW_PLAINTEXT_HTTP=true` on a trusted network |
 
 **Docker networking.** Inside a container, `127.0.0.1` is the **container itself**, not your machine. On macOS Docker Desktop use `AGENT_BASE_URL=http://host.docker.internal:4000` (not loopback, so it also needs `AGENT_ALLOW_PLAINTEXT_HTTP=true`, or use HTTPS). On Linux either run with `--network host` (then `127.0.0.1` works) or add `--add-host=host.docker.internal:host-gateway`. The gateway must listen on an interface the container can reach.
@@ -638,26 +691,32 @@ Fixed: `AGENT_MODEL`, `AGENT_REMOTE_MODEL_ID`, `AGENT_BASE_URL`, prices, `AGENT_
 Unavoidable differences to record: system instructions are a message (Chat), `instructions` (Responses) or `system` (Messages); tool schemas are wrapped differently; Messages requires `max_tokens`; the gateway's translation to its upstream may differ per protocol.
 
 ```bash
-for protocol in openai-chat openai-responses anthropic-messages; do
-  AGENT_PROTOCOL=$protocol cargo run --release -- smoke --strict --json \
-     --capability completion --capability tool-calling --max-cost-usd 0.10 > "smoke-$protocol.json"
+for p in openai-chat openai-responses anthropic-messages; do
+  AGENT_PROTOCOL="$p" cargo run --release --locked -- smoke --strict --json \
+     --capability completion --capability tool-calling --max-cost-usd 0.30 > "smoke-$p.json"
+  printf '%s: exit=%s\n' "$p" "$?"
 done
-jq -s 'map(.[] | {protocol, capability, outcome, input_tokens, output_tokens, estimated_cost_usd, duration_ms})' smoke-*.json
+jq -s 'map(.[] | {protocol, remote_model_id, capability, outcome,
+                  tool_call: .evidence.tool_call_received, tool_result: .evidence.tool_result_returned,
+                  next_request: .evidence.subsequent_model_request, usage_complete: .evidence.usage_complete,
+                  input_tokens, output_tokens, estimated_cost_usd, duration_ms, detail})' smoke-*.json
 ```
 
-Then, on synthetic tasks with known answers first, and later the same three GAIA questions per protocol:
-
-```bash
-AGENT_PROTOCOL=openai-chat      cargo run --release -- evaluate --limit 3 --label A-chat
-AGENT_PROTOCOL=openai-responses cargo run --release -- evaluate --limit 3 --label A-responses
-AGENT_PROTOCOL=anthropic-messages cargo run --release -- evaluate --limit 3 --label A-messages
-cargo run --release -- runs
-```
+One sample per protocol establishes compatibility, not speed or quality: do not rank protocols on it. Then run the same three pre-selected GAIA task ids (section D.13) once per protocol, each with its own label (`A-chat`, `A-responses`, `A-messages`).
 
 Measure, per run: completion success, tool-calling reliability (trace `ToolCall` events), multi-turn handling (tasks with more than one tool call), answer formatting (`FormatRetry` events, answer status), tokens, estimated cost, latency (`duration_ms`), errors and capability differences. `results --json` exposes all of these.
 
 ### Experiment B: different models, same protocol
 
-Fixed: `AGENT_PROTOCOL=openai-chat`, endpoint, limits, prompts. Varied: `AGENT_MODEL` (canonical identity, or a synthetic one plus `AGENT_MODEL_*` metadata for models outside the catalog) and `AGENT_REMOTE_MODEL_ID`. Each model first passes `smoke --strict --capability completion --capability tool-calling`, and models that fail it are excluded and noted. Start with synthetic checks, then representative GAIA tasks evaluated locally.
+Fixed: `AGENT_PROTOCOL=openai-chat`, endpoint, limits, prompts. Varied: `AGENT_MODEL` (canonical identity, or a synthetic one plus `AGENT_MODEL_*` metadata for models outside the catalog) and `AGENT_REMOTE_MODEL_ID`. A gateway's model list is not evidence of tools or vision. For a model outside the catalog, assert tools and set its capacities explicitly; leave vision unset (withheld) until its own vision smoke passes. Each model first passes `smoke --strict --capability completion --capability tool-calling`, and models that fail it are excluded and noted. Example for a small model (gateway-advertised limits are not verified):
+
+```bash
+AGENT_MODEL=selfhosted/qwen3-8b AGENT_REMOTE_MODEL_ID=qwen3-8B \
+AGENT_MODEL_SUPPORTS_TOOLS=true AGENT_MODEL_MAX_INPUT_TOKENS=20000 AGENT_MODEL_MAX_OUTPUT_TOKENS=20000 \
+AGENT_MODEL_INPUT_USD_PER_MTOK=<your rate> AGENT_MODEL_OUTPUT_USD_PER_MTOK=<your rate> \
+  cargo run --release --locked -- smoke --strict --capability completion --capability tool-calling --max-cost-usd 0.30
+```
+
+A 20,000-token input capacity is enforced per request. Long GAIA research conversations will hit it, and those tasks stop with a recorded reason rather than an oversized request. Start with synthetic checks, then representative GAIA tasks evaluated locally.
 
 Do **not** submit each variant to the official leaderboard to obtain correctness labels. `submit` stays a separate, deliberate step. No automated multi-model benchmark framework is introduced: these are separate runs of the existing evaluator, identified by their experiment fingerprints.

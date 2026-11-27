@@ -129,7 +129,7 @@ Rig also offers `on_model_select` (route turns to different models), `on_invalid
 
 **Error types worth knowing.** In 0.47 most provider failures surface as `PromptError::Report(ErrorReport)`, not `PromptError::Provider`. Classify retryability with `report.is_retryable()`. An earlier version of this project checked only `Provider`, so it never retried anything.
 
-**Testing against the real wire.** `ConnectOptions::base_url` points a catalog model at a local mock server. The provider's real encoder and decoder, catalog prices and usage are then exercised offline (`tests/common::anthropic_at`). `ConnectOptions::http` accepts a custom client. Rig's default client (`rig-reqwest`) already follows redirects itself and sends only harmless headers cross-origin.
+**Testing against the real wire.** `ConnectOptions::base_url` points a catalog model at a local mock server. The provider's real encoder and decoder, catalog prices and usage are then exercised offline (`tests/common::anthropic_at`). `ConnectOptions::http` accepts a custom client, and this project uses it for every inference connection: a `reqwest` client that follows no redirect, wrapped in Rig's `http_client::ReqwestClient`. Rig's default shared client follows redirects itself and strips credentials cross-origin, but on 307/308 it re-sends the request body, which for inference is the whole conversation ([20 §B.10](20-inference-gateways-and-api-protocols.md#b10-http-client-and-redirects-the-endpoint-is-a-destination-boundary)).
 
 ## 7. Structured output
 
@@ -191,7 +191,7 @@ let mut config = openai::OpenAIConfig::new(key)
     .with_route(openai::Route::Chat);              // or Route::Responses
 let model: DynModel<Completion> = ProviderConfig::OpenAi(config)
     .completion_model("global.anthropic.claude-sonnet-5-5",   // verbatim
-                      Transport::default().shared().unwrap(), // rig-reqwest's shared client
+                      inference_client()?,                    // no redirects; see §B.10 of 20
                       ModelFacts::new(claude_spec));          // canonical facts
 ```
 
@@ -200,6 +200,6 @@ The Anthropic variant uses `AnthropicConfig::with_key(&dialect, key)`, with `dia
 - `ModelFacts::for_model(vendor, id)` applies bound facts only when vendor **and** id match, so canonical facts never leak into another protocol's encoding.
 - `Usage` is normalized: input includes cache reads and writes, and output includes reasoning.
 - Unsupported generation options fail the request (`OnUnsupported::Error` is the default).
-- The shared client drops every credential header on a cross-origin redirect.
+- The shared client drops every credential header on a cross-origin redirect, but on 307/308 replays the body. Inference therefore uses a client that follows no redirect (`ConnectOptions::http`, and the `http` argument of `completion_model`).
 
 The full walkthrough, with the wire formats Rig sends, is [20-inference-gateways-and-api-protocols](20-inference-gateways-and-api-protocols.md).

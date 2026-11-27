@@ -11,6 +11,7 @@
   - One POST. The outcome is classified by what it proves: `NotSent` and `Rejected` mean not recorded; `Uncertain` and `Pending` mean unknown.
   - Only proven-unrecorded outcomes allow a new attempt without an explicit override naming the previous attempt.
   - **Amended 2026-11-27** (second review R2-P2-04): the **whole** history decides. The blocking attempt is the latest one that may have been recorded, even if rejected attempts follow it, and an override must name it and authorises one request. Nothing is sent if the history cannot be read or the `Pending` record cannot be made durable. A lost outcome write is reported with the server's answer. Only 400, 404 and 422 (the API's documented errors) count as rejections; other 4xx are uncertain.
+  - **Amended 2026-11-27** (gateway review SUB-P2-01): an acknowledgement could be replayed. After [Uncertain 1, acknowledged retry Rejected 2], attempt 1 still blocked, so the same approval authorised attempt 3, 4 and so on. An approval now also names **the attempt number it authorises** (`--attempt M`, the web form's hidden field), checked under the run lock before the create-exclusive `Pending` record. Once attempt M exists, the approval is stale, and another exceptional attempt needs a fresh approval against the updated history. CLI, web and `submit` share `submission::blocking_attempt`; the web page used to read only the latest record.
 - **Alternatives:**
   - SQLite with a transaction: also correct, but a dependency for one row per run.
   - A process mutex: insufficient across processes.

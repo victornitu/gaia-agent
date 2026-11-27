@@ -407,3 +407,45 @@ The first remediation fixed every confirmed finding and added 60 tests. A second
 **Remains.** This is policy verification, not legal advice. Three crates declare MIT without publishing a licence text; their notice uses the standard text, and it says so.
 
 **In general.** Licensing is a property of the *distributed artefact*, including transitive dependencies and bundled runtimes (here, a CPython WebAssembly build). Check it with a policy tool that has no silent exceptions, record the notices you owe, and treat a licence exception like a security exception: written down, justified, and temporary.
+
+## Gateway-review lessons
+
+The third independent review examined the provider-independent inference layer ([20](20-inference-gateways-and-api-protocols.md)). Every finding is a gap between a property that was *described* and one that was *enforced*.
+
+### A. Credential protection is not data protection
+
+The first gateway version used Rig's shared HTTP client, which strips `Authorization` and `x-api-key` when a redirect leaves the origin. A test showed it: the other server received the request without a key. But HTTP 307 and 308 mean "repeat this exact request there", **method and body**. For an inference request, the body is the system prompt, the question, every tool result, attachments and images. So a gateway (or anything able to answer in its place) returning `307 Location: https://elsewhere/` received the whole conversation, minus only the key. The test asserted the wrong property.
+
+The fix makes the configured endpoint a destination boundary: inference follows no redirect at all (`src/agent/model.rs::inference_client`). The test now puts confidential markers in the prompt and in a tool result and requires the other server to receive **zero** requests, for every protocol, auth scheme and redirect status (`tests/gateway.rs::redirects_never_carry_requests_to_another_destination` and neighbours). It fails against the old transport.
+
+**Lesson:** name the asset first. Here the assets were the key *and* the conversation, and each needs its own test.
+
+### B. Capability metadata is not capability enforcement
+
+`AGENT_MODEL_SUPPORTS_IMAGES=false` (or unknown vision) withheld the task's image from the first message, but `read_attachment` and `fetch_url` could still return image content, so the model received it one turn later. Declaring a capability is configuration; it only becomes a guarantee when every path that produces model input checks it. The fix enforces it where tool output becomes an image (`tools::web::image_output`, which returns a truthful note with the file's metadata), and again in the governor for every outgoing request, including the forced answer (`RequestLimits::images`). Tests inspect the HTTP bodies for the PNG signature on each protocol (`tests/gateway.rs::read_attachment_respects_the_image_capability`, `fetched_images_respect_the_image_capability`, `unknown_vision_withholds_images_on_every_request`), and one simulates a broken tool path to show the governor still stops it (`tests/agent.rs::the_governor_refuses_requests_carrying_images_the_model_cannot_take`).
+
+**Lesson:** enforce at the boundary where data leaves, and keep one independent check behind it.
+
+### C. Plausible success is not behavioural evidence
+
+The strict tool-calling smoke check passed on the answer `391` plus a `calculator` call event. A capable model computes `17 × 23` itself, and the event only shows the call was *attempted*. It did not show the tool succeeded, that its result reached the model, or that the answer depended on it. The new check attaches a file holding a fresh random code. It requires, in order: a typed call, a successful result carrying the code, a further model response, the exact code as the answer, and complete usage (`src/smoke.rs::RoundTrip`). A model cannot guess the code. Unit tests cover each superficial success (answer without call, failed call, denied call, no follow-up request, wrong answer, incomplete usage), and an integration test shows a guessing gateway failing strict mode.
+
+**Lesson:** design the check so that the only way to pass it is the behaviour you want to prove.
+
+### D. Context limits are not execution budgets
+
+`AGENT_MAX_TOKENS_PER_TASK=600000` bounds tokens *summed over a task*; it says nothing about whether *one* request fits a model whose input capacity is 20,000 tokens. Model capacity was displayed but not enforced, and it was mislabelled: Sonnet's catalog lists a 1,000,000-token *context window* (input plus output) and no input limit, which the profile presented as an input limit. Now the profile keeps the two apart, and the governor refuses, before sending, a request whose estimated input exceeds the input capacity or whose input plus requested output exceeds the context window. The forced answer is checked the same way. Cost budgets stay a third, separate limit. What remains approximate is the estimate itself: characters, not tokens, and fixed allowances for images and preamble (`tests/gateway.rs::model_capacity_is_distinct_from_the_task_token_budget` and neighbours).
+
+**Lesson:** a cumulative budget, a per-request capacity and a spending cap answer three different questions; one number cannot stand in for another.
+
+### E. An authorisation has a scope, or it is a standing permission
+
+An exceptional submission approval named the blocking attempt ("I accept that attempt 1 may be on the leaderboard"). After the authorised retry was rejected, attempt 1 was still the blocking attempt, so the same approval authorised attempt 3, then 4. The decision the operator made ("one more attempt, given this history") was not what the code checked ("attempt 1 is acknowledged"). The approval now names the attempt it authorises and is checked under the run lock; once that attempt exists, the approval is spent (`tests/evaluation.rs::an_exceptional_approval_authorises_one_attempt_only`, `one_exceptional_approval_cannot_be_used_twice_concurrently`). Reviewing this also found that the web page computed the blocking attempt from the latest record only (`tests/web.rs::the_web_form_scopes_an_acknowledgement_to_one_attempt`).
+
+**Lesson:** bind an approval to the state it was granted against, so it cannot outlive that state.
+
+### F. Protocol compatibility is not model capability
+
+The operator verified with curl that the gateway answers basic completions on all three protocols. That establishes that the endpoint, the authentication and the request shape are accepted. It does not establish that this model, through this translation, emits typed tool calls, accepts tool results on the next turn, reads images, honours reasoning or caching parameters, or reports usage. Each is a separate capability, and each can fail independently. A translating gateway may, for example, mishandle the `$defs`/`$ref` schemas Rig sends for tools, or drop `usage`. Hence the order for the live work: `doctor` (configuration only), then `smoke --strict` per protocol for completion and the tool round trip, then vision separately, and only then three pre-selected GAIA tasks.
+
+**Lesson:** "it answered" is the first rung of the ladder, not the top.
