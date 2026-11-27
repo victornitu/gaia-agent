@@ -21,11 +21,14 @@
 //!
 //! What is not bounded: a parser thread cannot be killed, so one that hangs
 //! past the timeout keeps its slot (and its memory) until it finishes; the
-//! semaphore keeps such threads from piling up. The legacy `xls`, `xlsb` and
-//! `ods` formats are read by calamine as whole ranges, so a crafted file can
-//! still make calamine allocate in proportion to the cell coordinates it
-//! declares. Memory is not capped per parser (that would need a separate
-//! process).
+//! semaphore keeps such threads from piling up. Memory is not capped per
+//! parser (that would need a separate process).
+//!
+//! The legacy `xls`, `xlsb` and `ods` formats are **refused** (second-review
+//! security check): calamine reads them as whole ranges, so a crafted file
+//! could make it allocate in proportion to the cell coordinates it declares,
+//! and the benchmark only uses `xlsx`. Only `xlsx`/`xlsm`, whose cells are
+//! streamed, are read.
 
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read};
@@ -319,6 +322,9 @@ pub fn spreadsheet_csv(bytes: &[u8]) -> Result<Vec<(String, String)>, ExtractErr
 
 /// Every worksheet, bounded. The grid starts at the first used row and
 /// column, as calamine's ranges do.
+const LEGACY_SPREADSHEET: &str = "legacy spreadsheet formats (xls, xlsb, ods) are not read: \
+     their reader loads whole sheets into memory without a bound. Only xlsx is supported";
+
 pub fn spreadsheet_sheets(bytes: &[u8]) -> Result<Vec<Sheet>, ExtractError> {
     let parse = |reason: String| ExtractError::Parse {
         kind: FileKind::Spreadsheet,
@@ -329,6 +335,9 @@ pub fn spreadsheet_sheets(bytes: &[u8]) -> Result<Vec<Sheet>, ExtractError> {
     }
     let mut workbook = calamine::open_workbook_auto_from_rs(Cursor::new(bytes.to_vec()))
         .map_err(|error| parse(error.to_string()))?;
+    if !matches!(workbook, Sheets::Xlsx(_)) {
+        return Err(parse(LEGACY_SPREADSHEET.to_owned()));
+    }
     let names = workbook.sheet_names();
     if names.len() > MAX_SHEETS {
         return Err(parse(format!(
@@ -369,22 +378,7 @@ pub fn spreadsheet_sheets(bytes: &[u8]) -> Result<Vec<Sheet>, ExtractError> {
                     keep(row, column, cell_text(&value), &mut truncated)?;
                 }
             }
-            other => {
-                let range = other
-                    .worksheet_range(&name)
-                    .map_err(|error| parse(error.to_string()))?;
-                let (top, left) = range.start().unwrap_or((0, 0));
-                for (row_index, row) in range.rows().enumerate() {
-                    for (column_index, value) in row.iter().enumerate() {
-                        keep(
-                            top + row_index as u32,
-                            left + column_index as u32,
-                            cell_text(value),
-                            &mut truncated,
-                        )?;
-                    }
-                }
-            }
+            _ => return Err(parse(LEGACY_SPREADSHEET.to_owned())),
         }
         let csv = grid_csv(&cells).map_err(parse)?;
         sheets.push(Sheet {
@@ -734,6 +728,33 @@ mod tests {
         assert!(sheets[0].truncated);
         let text = spreadsheet_text(&xlsx(&sheet)).expect("text");
         assert!(text.contains("are omitted"), "{text}");
+    }
+
+    /// A minimal OpenDocument spreadsheet: refused, not parsed.
+    #[test]
+    fn legacy_spreadsheet_formats_are_refused() {
+        use std::io::Write as _;
+        let mut buffer = Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut buffer);
+            let stored = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            zip.start_file("mimetype", stored).expect("file");
+            zip.write_all(b"application/vnd.oasis.opendocument.spreadsheet")
+                .expect("write");
+            zip.start_file("META-INF/manifest.xml", stored)
+                .expect("file");
+            zip.write_all(br#"<?xml version="1.0"?><manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0"><manifest:file-entry manifest:full-path="/" manifest:media-type="application/vnd.oasis.opendocument.spreadsheet"/><manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/></manifest:manifest>"#).expect("write");
+            zip.start_file("content.xml", stored).expect("file");
+            zip.write_all(br#"<?xml version="1.0"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><office:spreadsheet><table:table table:name="S"><table:table-row><table:table-cell><text:p>1</text:p></table:table-cell></table:table-row></table:table></office:spreadsheet></office:body></office:document-content>"#).expect("write");
+            zip.finish().expect("finish");
+        }
+        let error = spreadsheet_sheets(buffer.get_ref()).expect_err("refused");
+        assert!(error.to_string().contains("not read"), "{error}");
+        // An OLE (xls) header is refused too, whatever calamine makes of it.
+        let mut ole = vec![0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+        ole.resize(4096, 0);
+        assert!(spreadsheet_sheets(&ole).is_err());
     }
 
     #[test]
