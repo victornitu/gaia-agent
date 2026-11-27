@@ -114,6 +114,7 @@ impl App {
             "search_provider": self.config.search.as_ref().map(|search| search.provider.to_string()),
             "transcription": self.services.transcriber.as_ref().map(|transcriber| transcriber.describe()),
             "video_model": self.services.video.as_ref().map(|video| video.model().to_owned()),
+            "inference": self.config.model.endpoint.as_ref().map(|endpoint| endpoint.describe()),
             "agent_version": env!("CARGO_PKG_VERSION"),
         })
     }

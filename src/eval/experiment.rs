@@ -30,6 +30,19 @@
 //! directory. Rotating a key never invalidates a run, and no credential is
 //! ever written into the manifest. Service endpoints are fixed per provider
 //! in the code, so the provider name identifies them.
+//!
+//! **Inference configuration.** A model family (Claude Sonnet), a deployed
+//! model identifier (`global.anthropic.claude-sonnet-5-5` on one gateway), a
+//! transport protocol (Chat Completions, Responses, Messages) and an
+//! endpoint are four different things, and changing any of them can change
+//! behaviour even when the model is nominally the same. When the model is
+//! reached through a custom endpoint, or carries operator metadata, the
+//! identity records an `inference` block: canonical model, protocol,
+//! normalized endpoint, exact remote model id, effective capabilities,
+//! limits and pricing source (the prices themselves are under `prices`).
+//! The credential, the auth header style and unrelated variables are not in
+//! it. In plain catalog mode the block is absent, so identities of runs
+//! recorded before it existed are unchanged.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -64,6 +77,35 @@ pub struct Experiment {
     /// Prices used for admission and accounting.
     #[serde(default)]
     pub prices: serde_json::Value,
+    /// Custom endpoint and operator metadata (see the module docs); `None`
+    /// in plain catalog mode and in records written before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inference: Option<serde_json::Value>,
+}
+
+/// The inference block of `agent`'s identity, or `None` in plain catalog
+/// mode (the canonical reference then determines everything).
+pub fn inference_identity(agent: &GaiaAgent) -> Option<serde_json::Value> {
+    let handle = &agent.model;
+    if !handle.connection.is_custom() && agent.model_config.metadata.is_empty() {
+        return None;
+    }
+    let profile = &handle.profile;
+    Some(serde_json::json!({
+        "canonical_model": handle.reference,
+        "protocol": handle.connection.protocol,
+        "endpoint": handle.connection.endpoint,
+        "remote_model_id": handle.connection.remote_model_id,
+        "capabilities": {
+            "tools": profile.tools,
+            "images": profile.images,
+        },
+        "limits": {
+            "max_input_tokens": profile.max_input_tokens,
+            "max_output_tokens": profile.max_output_tokens,
+        },
+        "pricing_source": profile.pricing_source,
+    }))
 }
 
 /// This binary's build-content digest.
@@ -168,7 +210,8 @@ impl Experiment {
             "services": limits.service_prices,
         });
         let app_version = env!("CARGO_PKG_VERSION").to_owned();
-        let fingerprint = digest_json(&serde_json::json!({
+        let inference = inference_identity(agent);
+        let mut identity = serde_json::json!({
             "app_version": app_version,
             "rig_version": RIG_VERSION,
             "model": agent.model.reference,
@@ -179,7 +222,11 @@ impl Experiment {
             "task_limits": task_limits,
             "integrity_policy_sha256": integrity_policy_sha256,
             "prices": prices,
-        }));
+        });
+        if let (Some(inference), Some(identity)) = (&inference, identity.as_object_mut()) {
+            identity.insert("inference".to_owned(), inference.clone());
+        }
+        let fingerprint = digest_json(&identity);
         Self {
             fingerprint,
             app_version,
@@ -196,6 +243,7 @@ impl Experiment {
             task_limits,
             integrity_policy_sha256,
             prices,
+            inference,
         }
     }
 
@@ -224,6 +272,23 @@ impl Experiment {
                 self.integrity_policy_sha256 == current.integrity_policy_sha256,
             );
             differs("prices", self.prices == current.prices);
+            let part = |experiment: &Experiment, key: &str| {
+                experiment
+                    .inference
+                    .as_ref()
+                    .and_then(|inference| inference.get(key))
+                    .cloned()
+            };
+            for (key, name) in [
+                ("protocol", "API protocol"),
+                ("endpoint", "inference endpoint"),
+                ("remote_model_id", "remote model id"),
+                ("capabilities", "model capabilities"),
+                ("limits", "model limits"),
+                ("pricing_source", "pricing source"),
+            ] {
+                differs(name, part(self, key) == part(current, key));
+            }
             if differences.is_empty() {
                 differences.push("fingerprint".to_owned());
             }

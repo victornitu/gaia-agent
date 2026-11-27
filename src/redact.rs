@@ -56,6 +56,14 @@ impl Redactor {
         if let Some(key) = &config.model.api_key {
             secrets.push(key.expose().to_owned());
         }
+        if let Some(key) = config
+            .model
+            .endpoint
+            .as_ref()
+            .and_then(|endpoint| endpoint.api_key.as_ref())
+        {
+            secrets.push(key.expose().to_owned());
+        }
         if let Some(search) = &config.search {
             secrets.push(search.api_key.expose().to_owned());
         }
@@ -74,6 +82,7 @@ impl Redactor {
             secrets.push(secret.expose().to_owned());
         }
         for name in [
+            "AGENT_API_KEY",
             "ANTHROPIC_API_KEY",
             "OPENAI_API_KEY",
             "GEMINI_API_KEY",
