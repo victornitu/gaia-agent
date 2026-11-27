@@ -551,16 +551,18 @@ impl GaiaAgent {
             .attachment
             .as_ref()
             .map(|loaded| (loaded.file_name.as_str(), loaded.kind));
+        let image = task
+            .attachment
+            .as_ref()
+            .filter(|loaded| loaded.kind == FileKind::Image && self.model.accepts_images())
+            .and_then(|loaded| image_content(&loaded.bytes));
         let mut content = vec![UserContent::text(prompts::task_prompt(
-            question, attachment, &tools,
+            question,
+            attachment,
+            &tools,
+            image.is_some(),
         ))];
-        if let Some(loaded) = &task.attachment
-            && loaded.kind == FileKind::Image
-            && self.model.accepts_images()
-            && let Some(image) = image_content(&loaded.bytes)
-        {
-            content.push(image);
-        }
+        content.extend(image);
         Message::User { content }
     }
 
@@ -569,12 +571,33 @@ impl GaiaAgent {
     fn generation_options(&self) -> GenerationOptions {
         let mut options = GenerationOptions::default();
         if self.model_config.prompt_cache {
-            options = options.cache(CacheRetention::Short);
+            options = options.cache(self.cache_retention());
         }
         if let Some(effort) = self.model_config.reasoning_effort {
             options = options.reasoning(effort);
         }
         options
+    }
+
+    /// The shortest cache retention the model honours: `Short` unless the
+    /// catalog lists only longer ones. Rig refuses a retention the catalog
+    /// says a model does not keep (GPT-5.5 keeps 24 hours only), which made
+    /// every request of the default configuration fail for such a model.
+    fn cache_retention(&self) -> CacheRetention {
+        let listed = self
+            .model
+            .spec
+            .as_ref()
+            .filter(|_| !self.model.connection.is_custom())
+            .map(|spec| spec.caching.retention.as_slice())
+            .unwrap_or_default();
+        if listed.is_empty() || listed.contains(&CacheRetention::Short) {
+            CacheRetention::Short
+        } else if listed.contains(&CacheRetention::Long) {
+            CacheRetention::Long
+        } else {
+            CacheRetention::Short
+        }
     }
 
     /// One conversation. Deadlines and abort are applied by the caller.

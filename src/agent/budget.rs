@@ -96,7 +96,10 @@ impl CostModel {
     pub fn unpriced(&self, enabled: EnabledServices) -> Vec<&'static str> {
         let mut missing = Vec::new();
         if self.model.is_none() {
-            missing.push("model (no catalog price)");
+            missing.push(
+                "model (no price: set AGENT_MODEL_INPUT_USD_PER_MTOK and \
+                 AGENT_MODEL_OUTPUT_USD_PER_MTOK, or AGENT_MODEL_PRICING=catalog)",
+            );
         }
         if enabled.search && self.search.is_none() {
             missing.push("web search (SEARCH_COST_USD_PER_CALL)");

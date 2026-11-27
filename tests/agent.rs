@@ -51,6 +51,9 @@ fn agent(model: &MockCompletionModel, limits: Limits, private_http: bool) -> Gai
         reasoning_effort: None,
         prompt_cache: true,
         api_key: None,
+        api_key_env: None,
+        endpoint: None,
+        metadata: Default::default(),
     };
     GaiaAgent::new(
         ModelHandle::custom(model.clone(), "mock/model"),

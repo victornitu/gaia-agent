@@ -7,6 +7,7 @@ pub mod cli;
 pub mod config;
 pub mod eval;
 pub mod gaia;
+pub mod inference;
 pub mod integrity;
 pub mod net;
 pub mod provenance;

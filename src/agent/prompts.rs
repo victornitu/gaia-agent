@@ -35,16 +35,26 @@ Follow any formatting the question itself requests (for example "two decimal pla
 pub const TASK_TEMPLATE_VERSION: &str = "task-prompt-v1";
 
 /// The user message for a task. The question is quoted as data.
+///
+/// `image_included` says whether an image attachment is sent with the
+/// message; when the model is not known to read images it is withheld, and
+/// the prompt says so instead of claiming it is included.
 pub fn task_prompt(
     question: &Question,
     attachment: Option<(&str, FileKind)>,
     tools: &[&str],
+    image_included: bool,
 ) -> String {
     let attachment_note = match attachment {
         None => "This question has no attached file.".to_owned(),
-        Some((name, FileKind::Image)) => {
+        Some((name, FileKind::Image)) if image_included => {
             format!("The attached file `{name}` is an image; it is included with this message.")
         }
+        Some((name, FileKind::Image)) => format!(
+            "The attached file `{name}` is an image, but the configured model is not known to \
+             read images, so it is not included. Do not guess its content; if the question \
+             cannot be answered without seeing it, say so in your final answer."
+        ),
         Some((name, kind)) => format!(
             "A file is attached: `{name}` (detected type: {kind:?}). Read it with read_attachment{}.",
             if tools.contains(&"run_python") {

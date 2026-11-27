@@ -92,23 +92,95 @@ pub struct Config {
 
 #[derive(Clone, Debug)]
 pub struct ModelConfig {
-    /// Rig catalog reference, for example `anthropic/claude-sonnet-5-5`.
+    /// The canonical model identity: a Rig catalog reference, for example
+    /// `anthropic/claude-sonnet-5-5`. Supplies metadata; in catalog mode it
+    /// also selects the provider.
     pub reference: String,
+    /// Per-request output limit (`AGENT_MAX_OUTPUT_TOKENS`), not the model's
+    /// advertised capacity (`AGENT_MODEL_MAX_OUTPUT_TOKENS`).
     pub max_output_tokens: u64,
     pub temperature: Option<f64>,
     /// Reasoning effort (`low`, `medium`, `high`, ...); provider default if unset.
     pub reasoning_effort: Option<rig::completion::Effort>,
     /// Ask the provider to cache the repeated conversation prefix.
     pub prompt_cache: bool,
-    /// The provider key, read from the vendor's variable (for example
-    /// `ANTHROPIC_API_KEY`). Passed to Rig explicitly, so the model only
-    /// ever uses a key that went through this configuration.
+    /// Catalog mode only: the vendor key, read from the vendor's variable
+    /// (for example `ANTHROPIC_API_KEY`). Passed to Rig explicitly, so the
+    /// model only ever uses a key that went through this configuration.
+    /// Always `None` in endpoint mode, whose key is the endpoint's own.
     pub api_key: Option<Secret>,
+    /// The variable `api_key` was read from.
+    pub api_key_env: Option<&'static str>,
+    /// Endpoint mode (`AGENT_PROTOCOL` set): protocol, API root, remote
+    /// model id and the endpoint's own credential. `None` in catalog mode.
+    pub endpoint: Option<crate::inference::EndpointConfig>,
+    /// Operator-supplied model metadata, overriding the catalog.
+    pub metadata: crate::inference::ModelMetadataConfig,
 }
 
 impl ModelConfig {
+    /// A catalog-mode configuration with default generation settings.
+    pub fn new(reference: impl Into<String>) -> Self {
+        Self {
+            reference: reference.into(),
+            max_output_tokens: 8_192,
+            temperature: None,
+            reasoning_effort: None,
+            prompt_cache: true,
+            api_key: None,
+            api_key_env: None,
+            endpoint: None,
+            metadata: Default::default(),
+        }
+    }
+
     pub fn vendor(&self) -> &str {
         self.reference.split('/').next().unwrap_or_default()
+    }
+
+    /// The model part of the canonical reference.
+    pub fn catalog_model_id(&self) -> &str {
+        self.reference
+            .split_once('/')
+            .map(|(_, model)| model)
+            .unwrap_or_default()
+    }
+
+    /// Whether a model credential is configured (or explicitly not needed).
+    pub fn has_credential(&self) -> bool {
+        match &self.endpoint {
+            Some(endpoint) => {
+                endpoint.api_key.is_some() || endpoint.auth == crate::inference::AuthScheme::None
+            }
+            None => self.api_key.is_some(),
+        }
+    }
+
+    /// Where the model credential comes from, for diagnostics. Never the
+    /// value.
+    pub fn credential_source(&self) -> String {
+        match &self.endpoint {
+            Some(endpoint) if endpoint.auth == crate::inference::AuthScheme::None => {
+                "none (AGENT_AUTH=none: no credential is sent)".to_owned()
+            }
+            Some(endpoint) => format!(
+                "AGENT_API_KEY ({}), sent as {}",
+                if endpoint.api_key.is_some() {
+                    "set"
+                } else {
+                    "not set"
+                },
+                endpoint.auth
+            ),
+            None => {
+                let names = model_key_envs(self.vendor());
+                match (self.api_key_env, names.is_empty()) {
+                    (Some(name), _) => format!("{name} (set)"),
+                    (None, false) => format!("{} (not set)", names.join(" or ")),
+                    (None, true) => format!("unknown vendor `{}`", self.vendor()),
+                }
+            }
+        }
     }
 }
 
@@ -400,10 +472,38 @@ impl Config {
             task_retries: parse(env, "EVAL_TASK_RETRIES", defaults.task_retries, 0..=5)?,
         };
 
+        let reference = env
+            .get("AGENT_MODEL")
+            .unwrap_or_else(|| DEFAULT_MODEL.to_owned());
+        let Some((vendor, catalog_model_id)) = reference
+            .split_once('/')
+            .filter(|(vendor, model)| !vendor.is_empty() && !model.is_empty())
+        else {
+            return Err(invalid(
+                "AGENT_MODEL",
+                "expected a `vendor/model` reference",
+            ));
+        };
+        let endpoint = crate::inference::endpoint_from_env(env, catalog_model_id)?;
+        // Catalog mode reads the vendor's own key variable (the first set of
+        // those Rig names for it). Endpoint mode never reads vendor keys.
+        let (api_key, api_key_env) = match &endpoint {
+            Some(_) => (None, None),
+            None => model_key_envs(vendor)
+                .into_iter()
+                .find_map(|name| {
+                    env.get(name)
+                        .map(|key| (Some(Secret::new(key)), Some(name)))
+                })
+                .unwrap_or((None, None)),
+        };
+        let prompt_cache = match crate::inference::parse_bool(env, "AGENT_PROMPT_CACHE")? {
+            Some(cache) => cache,
+            // Caching parameters are optional protocol features a gateway
+            // may reject: off unless asked for on a custom endpoint.
+            None => endpoint.is_none(),
+        };
         let model = ModelConfig {
-            reference: env
-                .get("AGENT_MODEL")
-                .unwrap_or_else(|| DEFAULT_MODEL.to_owned()),
             max_output_tokens: parse(env, "AGENT_MAX_OUTPUT_TOKENS", 8_192, 256..=128_000)?,
             temperature: env
                 .get("AGENT_TEMPERATURE")
@@ -413,18 +513,13 @@ impl Config {
                 .get("AGENT_REASONING_EFFORT")
                 .map(|value| parse_effort(&value))
                 .transpose()?,
-            api_key: None,
-            prompt_cache: !matches!(
-                env.get("AGENT_PROMPT_CACHE").as_deref(),
-                Some("off" | "false" | "0")
-            ),
+            api_key,
+            api_key_env,
+            prompt_cache,
+            endpoint,
+            metadata: crate::inference::metadata_from_env(env)?,
+            reference,
         };
-        if !model.reference.contains('/') {
-            return Err(invalid(
-                "AGENT_MODEL",
-                "expected a `vendor/model` reference",
-            ));
-        }
 
         let search = match env.get("SEARCH_PROVIDER") {
             Some(name) => {
@@ -527,25 +622,15 @@ impl Config {
             web,
         })
     }
-
-    /// The model's API key environment variable.
-    pub fn model_key_env(&self) -> Option<&'static str> {
-        model_key_env(self.model.vendor())
-    }
 }
 
-/// The environment variable holding a vendor's API key, as Rig's catalog
-/// names it.
-pub fn model_key_env(vendor: &str) -> Option<&'static str> {
-    match vendor {
-        "anthropic" => Some("ANTHROPIC_API_KEY"),
-        "openai" => Some("OPENAI_API_KEY"),
-        "google" | "gemini" => Some("GEMINI_API_KEY"),
-        "openrouter" => Some("OPENROUTER_API_KEY"),
-        "groq" => Some("GROQ_API_KEY"),
-        "mistral" => Some("MISTRAL_API_KEY"),
-        _ => None,
-    }
+/// The environment variables a catalog vendor's key is read from, in
+/// order, as Rig's provider registry names them (`ANTHROPIC_API_KEY`,
+/// `OPENAI_API_KEY`, ...). Empty for a vendor the registry cannot connect.
+pub fn model_key_envs(vendor: &str) -> Vec<&'static str> {
+    rig::providers::registry::ProviderId::catalog(vendor)
+        .map(|provider| provider.api_key_envs())
+        .unwrap_or_default()
 }
 
 fn parse_effort(value: &str) -> Result<rig::completion::Effort, ConfigError> {
@@ -835,5 +920,61 @@ mod tests {
     #[test]
     fn model_reference_must_name_a_vendor() {
         assert!(Config::from(&env(&[("AGENT_MODEL", "claude")])).is_err());
+        assert!(Config::from(&env(&[("AGENT_MODEL", "anthropic/")])).is_err());
+    }
+
+    #[test]
+    fn catalog_mode_reads_the_vendor_key() {
+        // Regression: the vendor key used to be left unset, so the model
+        // never connected outside the tests.
+        let config = Config::from(&env(&[("ANTHROPIC_API_KEY", "sk-ant-synthetic-000000")]))
+            .expect("parses");
+        assert_eq!(
+            config.model.api_key.as_ref().map(Secret::expose),
+            Some("sk-ant-synthetic-000000")
+        );
+        assert_eq!(config.model.api_key_env, Some("ANTHROPIC_API_KEY"));
+        assert!(config.model.has_credential());
+        let config = Config::from(&env(&[
+            ("AGENT_MODEL", "openai/gpt-5.5"),
+            ("ANTHROPIC_API_KEY", "sk-ant-synthetic-000000"),
+            ("TRANSCRIPTION_PROVIDER", "none"),
+        ]))
+        .expect("parses");
+        assert!(
+            config.model.api_key.is_none(),
+            "another vendor's key is not used"
+        );
+        assert!(config.model.credential_source().contains("OPENAI_API_KEY"));
+    }
+
+    #[test]
+    fn prompt_cache_defaults_depend_on_the_mode() {
+        assert!(Config::from(&env(&[])).expect("parses").model.prompt_cache);
+        let endpoint = [
+            ("AGENT_PROTOCOL", "openai-chat"),
+            ("AGENT_BASE_URL", "http://127.0.0.1:4000"),
+            ("AGENT_API_KEY", "gateway-key-000000"),
+        ];
+        assert!(
+            !Config::from(&env(&endpoint))
+                .expect("parses")
+                .model
+                .prompt_cache
+        );
+        let mut on = endpoint.to_vec();
+        on.push(("AGENT_PROMPT_CACHE", "on"));
+        assert!(Config::from(&env(&on)).expect("parses").model.prompt_cache);
+        let error =
+            Config::from(&env(&[("AGENT_PROMPT_CACHE", "sometimes")])).expect_err("invalid");
+        assert!(error.to_string().contains("AGENT_PROMPT_CACHE"));
+    }
+
+    #[test]
+    fn invalid_protocols_are_configuration_errors() {
+        let error = Config::from(&env(&[("AGENT_PROTOCOL", "bedrock")])).expect_err("invalid");
+        assert!(error.to_string().contains("AGENT_PROTOCOL"));
+        let error = Config::from(&env(&[("AGENT_PROTOCOL", "openai-chat")])).expect_err("no URL");
+        assert!(error.to_string().contains("AGENT_BASE_URL"));
     }
 }

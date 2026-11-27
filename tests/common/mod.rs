@@ -44,6 +44,9 @@ pub fn model_config(reference: &str) -> ModelConfig {
         reasoning_effort: None,
         prompt_cache: false,
         api_key: Some(Secret::new("synthetic-test-key")),
+        api_key_env: Some("ANTHROPIC_API_KEY"),
+        endpoint: None,
+        metadata: Default::default(),
     }
 }
 
@@ -94,12 +97,12 @@ pub fn scripted(model: &MockCompletionModel, services: Services) -> GaiaAgent {
 
 /// A scripted model that carries Claude Sonnet 5.5's catalog prices.
 pub fn priced(model: &MockCompletionModel) -> ModelHandle {
-    let mut handle = ModelHandle::custom(model.clone(), SONNET);
-    handle.spec = rig::catalog::Catalog::builtin()
-        .resolve(SONNET)
-        .ok()
-        .map(|resolved| resolved.shared());
-    handle
+    ModelHandle::custom(model.clone(), SONNET).with_spec(
+        rig::catalog::Catalog::builtin()
+            .resolve(SONNET)
+            .expect("listed")
+            .shared(),
+    )
 }
 
 pub fn question(task_id: &str, text: &str) -> Question {

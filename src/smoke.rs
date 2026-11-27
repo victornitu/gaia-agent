@@ -81,6 +81,14 @@ pub struct SmokeReport {
     /// Estimated USD (list prices or configured per-call estimates).
     pub estimated_cost_usd: Option<f64>,
     pub limitations: String,
+    /// Model checks: the protocol, normalized endpoint and remote model id
+    /// that were exercised (never a credential).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_model_id: Option<String>,
 }
 
 struct Check<'a> {
@@ -109,6 +117,9 @@ fn report(
         output_tokens: None,
         estimated_cost_usd: Some(0.0),
         limitations: String::new(),
+        protocol: None,
+        endpoint: None,
+        remote_model_id: None,
     }
 }
 
@@ -177,13 +188,24 @@ impl Check<'_> {
     }
 
     fn model_key(&self) -> (bool, String) {
-        let name = self
-            .app
-            .config
-            .model_key_env()
-            .unwrap_or("the vendor's API key")
-            .to_owned();
-        (self.app.config.model.api_key.is_some(), name)
+        let model = &self.app.config.model;
+        (model.has_credential(), model.credential_source())
+    }
+
+    /// Record which protocol, endpoint and remote model a model check uses.
+    fn transport(&self, out: &mut SmokeReport) {
+        let model = &self.app.config.model;
+        match &model.endpoint {
+            Some(endpoint) => {
+                out.protocol = Some(endpoint.protocol.to_string());
+                out.endpoint = Some(endpoint.root.endpoint(endpoint.protocol));
+                out.remote_model_id = Some(endpoint.remote_model_id.clone());
+            }
+            None => {
+                out.protocol = Some("catalog".to_owned());
+                out.remote_model_id = Some(model.catalog_model_id().to_owned());
+            }
+        }
     }
 
     fn from_task(out: &mut SmokeReport, result: &TaskResult, pass: impl Fn(&str) -> bool) {
@@ -197,6 +219,11 @@ impl Check<'_> {
             (Some(_), _) => Outcome::Responded,
             (None, _) => Outcome::Failed,
         };
+        // Usage drives every estimate and budget: a provider that answers
+        // without reporting it has not passed.
+        if out.outcome == Outcome::Passed && !result.accounting.complete {
+            out.outcome = Outcome::Responded;
+        }
         out.detail = format!(
             "status {:?}; answer `{}`; {} model request(s){}{}",
             result.status,
@@ -226,10 +253,11 @@ impl Check<'_> {
     ) -> SmokeReport {
         let (present, key) = self.model_key();
         let mut out = report(capability, self.model_provider(), &key, true, expected);
+        self.transport(&mut out);
         out.credentials_present = present;
         if !present {
             out.outcome = Outcome::NotConfigured;
-            out.detail = format!("{key} is not set");
+            out.detail = format!("no model credential: {key}");
             out.estimated_cost_usd = None;
             return out;
         }
@@ -285,7 +313,7 @@ impl Check<'_> {
             "tool-calling" => {
                 self.model_check(
                     "tool-calling",
-                    "a calculator tool call, then `FINAL ANSWER: 391`",
+                    "a typed calculator tool call, its result sent back in a second turn, then `FINAL ANSWER: 391`, with usage reported",
                     "This is a tool-calling check. Use the calculator tool to compute 17 * 23, then give the result.",
                     None,
                     |answer| answer == "391",
@@ -299,13 +327,18 @@ impl Check<'_> {
                 .await
             }
             "vision" => {
-                let supported = ModelHandle::connect(&self.app.config.model)
-                    .map(|model| model.accepts_images())
-                    .unwrap_or(false);
-                if !supported {
-                    let mut out = report("vision", self.model_provider(), "an image-capable model", true, "the colour of a square");
+                let images = ModelHandle::connect(&self.app.config.model)
+                    .map(|model| model.profile.images);
+                if !images.as_ref().is_ok_and(|images| images.value == Some(true)) {
+                    let mut out = report("vision", self.model_provider(), "an image-capable model (AGENT_MODEL_SUPPORTS_IMAGES)", true, "the colour of a square");
+                    self.transport(&mut out);
                     out.outcome = Outcome::NotConfigured;
-                    out.detail = "the configured model does not accept images (or is not in Rig's catalog)".to_owned();
+                    out.estimated_cost_usd = None;
+                    out.detail = match images {
+                        Ok(images) if images.value == Some(false) => format!("the model does not accept images ({})", images.source),
+                        Ok(_) => "image support is unknown: images are never sent on a guess; set AGENT_MODEL_SUPPORTS_IMAGES=true to test it".to_owned(),
+                        Err(error) => format!("{error:#}"),
+                    };
                     return out;
                 }
                 let image = Attachment {
@@ -818,6 +851,27 @@ pub async fn run(
     max_cost_usd: Option<f64>,
     json: bool,
 ) -> anyhow::Result<Vec<SmokeReport>> {
+    let mut check = Check {
+        app,
+        budget_left: max_cost_usd,
+    };
+    let reports = check_all(&mut check, capabilities, json).await;
+    persist(app, &reports, max_cost_usd, json)?;
+    Ok(reports)
+}
+
+/// Whether `reports` satisfy strict mode: every requested check passed. A
+/// missing credential, a skipped paid check and an unexpected answer all
+/// fail it.
+pub fn strict_failures(reports: &[SmokeReport]) -> Vec<String> {
+    reports
+        .iter()
+        .filter(|report| report.outcome != Outcome::Passed)
+        .map(|report| format!("{} ({:?})", report.capability, report.outcome))
+        .collect()
+}
+
+async fn check_all(check: &mut Check<'_>, capabilities: &[String], json: bool) -> Vec<SmokeReport> {
     let mut selected: Vec<String> = Vec::new();
     for capability in capabilities {
         if capability == "all" {
@@ -826,19 +880,45 @@ pub async fn run(
             selected.push(capability.clone());
         }
     }
-    selected.dedup();
-    let mut check = Check {
-        app,
-        budget_left: max_cost_usd,
-    };
+    let mut seen = std::collections::HashSet::new();
+    selected.retain(|capability| seen.insert(capability.clone()));
     let mut reports = Vec::new();
     for capability in &selected {
-        let report = check.run(capability).await;
+        let report = redacted(&check.app.redactor, check.run(capability).await);
         if !json {
             print_report(&report);
         }
         reports.push(report);
     }
+    reports
+}
+
+/// Every free-text field passed through the redactor, so no report printed
+/// or saved can carry a credential an error message echoed.
+fn redacted(redactor: &crate::redact::Redactor, mut report: SmokeReport) -> SmokeReport {
+    for field in [
+        &mut report.provider,
+        &mut report.required_configuration,
+        &mut report.expected,
+        &mut report.detail,
+        &mut report.limitations,
+    ] {
+        *field = redactor.redact(field);
+    }
+    for field in [&mut report.endpoint, &mut report.remote_model_id] {
+        if let Some(value) = field.as_mut() {
+            *value = redactor.redact(value);
+        }
+    }
+    report
+}
+
+fn persist(
+    app: &App,
+    reports: &[SmokeReport],
+    max_cost_usd: Option<f64>,
+    json: bool,
+) -> anyhow::Result<()> {
     let total: f64 = reports
         .iter()
         .filter_map(|report| report.estimated_cost_usd)
@@ -849,9 +929,9 @@ pub async fn run(
         "{}.json",
         chrono::Utc::now().format("%Y%m%dT%H%M%SZ")
     ));
-    std::fs::write(&path, serde_json::to_vec_pretty(&reports)?)?;
+    std::fs::write(&path, serde_json::to_vec_pretty(reports)?)?;
     if json {
-        println!("{}", serde_json::to_string_pretty(&reports)?);
+        println!("{}", serde_json::to_string_pretty(reports)?);
     } else {
         println!(
             "\nEstimated spend: ${total:.4} (list prices and your per-call estimates; not an invoice)"
@@ -862,7 +942,7 @@ pub async fn run(
         println!("Report saved to {}", path.display());
     }
     std::io::stdout().flush().ok();
-    Ok(reports)
+    Ok(())
 }
 
 fn print_report(report: &SmokeReport) {
@@ -875,6 +955,21 @@ fn print_report(report: &SmokeReport) {
     };
     println!("{mark} {:<14} {:?}", report.capability, report.outcome);
     println!("    provider:      {}", report.provider);
+    if let Some(protocol) = &report.protocol {
+        println!(
+            "    transport:     {protocol}{}{}",
+            report
+                .endpoint
+                .as_deref()
+                .map(|endpoint| format!(" at {endpoint}"))
+                .unwrap_or_default(),
+            report
+                .remote_model_id
+                .as_deref()
+                .map(|id| format!(", model `{id}`"))
+                .unwrap_or_default()
+        );
+    }
     println!(
         "    configuration: {} (credentials present: {})",
         report.required_configuration, report.credentials_present

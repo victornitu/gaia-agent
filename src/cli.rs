@@ -91,6 +91,10 @@ pub enum Command {
         /// Print JSON.
         #[arg(long)]
         json: bool,
+        /// Exit non-zero unless every requested check passed: a missing
+        /// credential, a skipped paid check or an unexpected answer fails.
+        #[arg(long)]
+        strict: bool,
     },
     /// Start the web application.
     Serve,
@@ -159,11 +163,18 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             capabilities,
             max_cost_usd,
             json,
+            strict,
         } => {
             if max_cost_usd.is_some_and(|usd| !usd.is_finite() || usd <= 0.0) {
                 bail!("--max-cost-usd must be a positive number");
             }
             let reports = crate::smoke::run(&app, &capabilities, max_cost_usd, json).await?;
+            if strict {
+                let failures = crate::smoke::strict_failures(&reports);
+                if !failures.is_empty() {
+                    bail!("strict mode: not passed: {}", failures.join(", "));
+                }
+            }
             if reports
                 .iter()
                 .any(|report| report.outcome == crate::smoke::Outcome::Failed)
@@ -185,6 +196,121 @@ fn note(label: &str, detail: impl std::fmt::Display) {
     println!("! {label:<22} {detail}");
 }
 
+/// The model part of `doctor`: identity, transport, credential source,
+/// effective metadata and pricing. Contacts nothing.
+fn model_section(app: &App) -> bool {
+    let config = &app.config;
+    let model = &config.model;
+    let mut ready = true;
+    println!("Model");
+    check(true, "canonical model", &model.reference);
+    match &model.endpoint {
+        Some(endpoint) => {
+            check(true, "protocol", endpoint.protocol);
+            check(true, "endpoint", endpoint.root.endpoint(endpoint.protocol));
+            check(true, "remote model id", &endpoint.remote_model_id);
+            if !endpoint.root.is_loopback() && endpoint.root.as_str().starts_with("http://") {
+                note(
+                    "transport security",
+                    "plaintext HTTP to a non-loopback host (AGENT_ALLOW_PLAINTEXT_HTTP)",
+                );
+            }
+        }
+        None => {
+            check(
+                true,
+                "protocol",
+                "catalog (the vendor's own API, chosen by Rig)",
+            );
+            check(true, "remote model id", model.catalog_model_id());
+        }
+    }
+    ready &= check(
+        model.has_credential(),
+        "model credential",
+        model.credential_source(),
+    );
+    note(
+        "generation",
+        format!(
+            "max {} output tokens per request; temperature {}; reasoning effort {}; prompt cache {}",
+            model.max_output_tokens,
+            model
+                .temperature
+                .map_or("provider default".to_owned(), |t| t.to_string()),
+            model
+                .reasoning_effort
+                .map_or("provider default".to_owned(), |e| format!("{e:?}")
+                    .to_lowercase()),
+            if model.prompt_cache { "on" } else { "off" },
+        ),
+    );
+    match app.agent() {
+        Ok(agent) => {
+            let handle = &agent.model;
+            let profile = &handle.profile;
+            if handle.spec.is_none() {
+                note(
+                    "model catalog",
+                    "not in Rig's catalog: metadata comes from AGENT_MODEL_* only",
+                );
+            }
+            let capability = |fact: crate::agent::model::Fact<bool>| match fact.value {
+                Some(true) => format!("supported ({}; not live-verified)", fact.source),
+                Some(false) => format!("NOT supported ({})", fact.source),
+                None => "unknown".to_owned(),
+            };
+            check(
+                profile.tools.value == Some(true),
+                "tool calling",
+                capability(profile.tools),
+            );
+            check(
+                profile.images.value == Some(true),
+                "image input",
+                format!(
+                    "{}{}",
+                    capability(profile.images),
+                    if profile.images.value == Some(true) {
+                        ""
+                    } else {
+                        "; images are withheld and the prompt says so"
+                    }
+                ),
+            );
+            let limit = |fact: crate::agent::model::Fact<u64>| {
+                fact.value
+                    .map_or("unknown".to_owned(), |v| format!("{v} ({})", fact.source))
+            };
+            note(
+                "model limits",
+                format!(
+                    "input {}; output {}",
+                    limit(profile.max_input_tokens),
+                    limit(profile.max_output_tokens)
+                ),
+            );
+            match handle.describe_pricing() {
+                Some(pricing) => check(true, "model pricing", pricing),
+                None => check(
+                    false,
+                    "model pricing",
+                    if handle.connection.is_custom() {
+                        "unknown: set AGENT_MODEL_INPUT_USD_PER_MTOK and \
+                         AGENT_MODEL_OUTPUT_USD_PER_MTOK, or AGENT_MODEL_PRICING=catalog to assume \
+                         catalog list prices"
+                    } else {
+                        "unknown: not in Rig's catalog; set AGENT_MODEL_*_USD_PER_MTOK"
+                    },
+                ),
+            };
+        }
+        Err(error) => ready &= check(false, "model", app.redactor.redact(&format!("{error:#}"))),
+    }
+    println!();
+    ready
+}
+
 async fn doctor(app: &App) -> anyhow::Result<()> {
     let config = &app.config;
     println!("gaia-agent {} (Rig 0.47.1)", env!("CARGO_PKG_VERSION"));
@@ -197,61 +323,7 @@ async fn doctor(app: &App) -> anyhow::Result<()> {
     );
     let mut ready = true;
 
-    let key_env = config.model_key_env();
-    let key_present = config.model.api_key.is_some();
-    ready &= check(
-        key_present,
-        "model credentials",
-        match key_env {
-            Some(name) if key_present => format!("{name} is set"),
-            Some(name) => format!("{name} is not set"),
-            None => format!(
-                "unknown vendor `{}`; set its key as Rig's catalog expects",
-                config.model.vendor()
-            ),
-        },
-    );
-    match app.agent() {
-        Ok(agent) => {
-            let model = &agent.model;
-            check(true, "model", &model.reference);
-            match &model.spec {
-                Some(spec) => {
-                    check(
-                        spec.tools,
-                        "tool calling",
-                        if spec.tools {
-                            "supported"
-                        } else {
-                            "NOT supported"
-                        },
-                    );
-                    check(
-                        spec.input.image,
-                        "image input",
-                        if spec.input.image {
-                            "supported"
-                        } else {
-                            "not supported"
-                        },
-                    );
-                    match model.describe_pricing() {
-                        Some(pricing) => check(true, "pricing (catalog)", pricing),
-                        None => check(
-                            false,
-                            "pricing (catalog)",
-                            "unknown: cost estimates disabled",
-                        ),
-                    };
-                }
-                None => note(
-                    "model catalog",
-                    "model not in Rig's catalog: capabilities and prices unknown",
-                ),
-            }
-        }
-        Err(error) => ready &= check(false, "model", format!("{error:#}")),
-    }
+    ready &= model_section(app);
 
     match &config.search {
         Some(search) => check(true, "web search", search.provider),

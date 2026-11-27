@@ -130,29 +130,22 @@ pub async fn dashboard(
     let (layout, _) = layout(&state, &session).await;
     let app = &state.app;
     let config = &app.config;
-    let key_env = config.model_key_env();
-    let key_present = config.model.api_key.is_some();
-    let spec = rig::catalog::Catalog::builtin()
-        .resolve(config.model.reference.as_str())
-        .ok()
-        .map(|resolved| resolved.shared());
-    let pricing = spec
-        .as_ref()
-        .and_then(|spec| spec.pricing.as_ref())
-        .map(|pricing| {
-            format!(
-                "${}/M input, ${}/M output (Rig catalog list price)",
-                pricing.input, pricing.output
-            )
-        })
-        .unwrap_or_else(|| "unknown".to_owned());
+    let key_present = config.model.has_credential();
+    let pricing = match app.agent() {
+        Ok(agent) => agent
+            .model
+            .describe_pricing()
+            .unwrap_or_else(|| "unknown".to_owned()),
+        Err(error) => format!(
+            "model not connected: {}",
+            app.redactor.redact(&format!("{error:#}"))
+        ),
+    };
     let checks = vec![
         Check {
             ok: key_present,
             label: "Model credentials",
-            detail: key_env.map_or("unknown vendor".to_owned(), |name| {
-                format!("{name} {}", if key_present { "set" } else { "missing" })
-            }),
+            detail: config.model.credential_source(),
         },
         Check {
             ok: config.search.is_some(),
