@@ -447,36 +447,209 @@ async fn auth_schemes_are_explicit() {
     }
 }
 
-#[tokio::test]
-async fn a_redirect_to_another_origin_carries_no_credential() {
-    let elsewhere = gateway("/v1/messages", vec![messages_text("FINAL ANSWER: ok")]).await;
+// ------------------------------------------------- GW-P1-01: redirects
+
+const PROMPT_MARKER: &str = "PROMPT-CONFIDENTIAL-MARKER-4471";
+const RESULT_MARKER: &str = "TOOL-RESULT-CONFIDENTIAL-MARKER-9038";
+
+/// A configured gateway that answers the first request normally (a
+/// `read_attachment` call, or text) and redirects request number
+/// `redirect_at` (1-based) to `location` with `status`.
+struct Redirecting {
+    first: Value,
+    redirect_at: usize,
+    status: u16,
+    location: String,
+    seen: AtomicUsize,
+}
+
+impl Respond for Redirecting {
+    fn respond(&self, _: &Request) -> ResponseTemplate {
+        let n = self.seen.fetch_add(1, Ordering::SeqCst) + 1;
+        if n >= self.redirect_at {
+            ResponseTemplate::new(self.status).insert_header("location", self.location.as_str())
+        } else {
+            ResponseTemplate::new(200).set_body_json(self.first.clone())
+        }
+    }
+}
+
+fn read_attachment_call(protocol: &str) -> Value {
+    match protocol {
+        "openai-chat" => {
+            let mut reply = chat_tool_call();
+            reply["choices"][0]["message"]["tool_calls"][0]["function"] =
+                json!({"name": "read_attachment", "arguments": "{}"});
+            reply
+        }
+        "openai-responses" => {
+            let mut reply = responses_tool_call();
+            reply["output"][0]["name"] = json!("read_attachment");
+            reply["output"][0]["arguments"] = json!("{}");
+            reply
+        }
+        _ => {
+            let mut reply = messages_tool_call();
+            reply["content"][0]["name"] = json!("read_attachment");
+            reply["content"][0]["input"] = json!({});
+            reply
+        }
+    }
+}
+
+fn route_of(protocol: &str) -> &'static str {
+    match protocol {
+        "openai-chat" => "/v1/chat/completions",
+        "openai-responses" => "/v1/responses",
+        _ => "/v1/messages",
+    }
+}
+
+fn confidential_attachment() -> gaia_agent::gaia::Attachment {
+    gaia_agent::gaia::Attachment {
+        file_name: "notes.txt".to_owned(),
+        content_type: Some("text/plain".to_owned()),
+        bytes: bytes::Bytes::from(format!("Internal notes: {RESULT_MARKER}\n")),
+    }
+}
+
+/// Run one task against a gateway that redirects request `redirect_at`, and
+/// return (requests the gateway received, requests the other origin
+/// received, the task result). The other origin would answer anything.
+async fn redirected(
+    protocol: &str,
+    auth: &str,
+    status: u16,
+    redirect_at: usize,
+    retries: u32,
+) -> (usize, Vec<(Request, Value)>, gaia_agent::agent::TaskResult) {
+    let route = route_of(protocol);
+    let elsewhere = MockServer::start().await;
+    Mock::given(wiremock::matchers::any())
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_text("FINAL ANSWER: ok")))
+        .mount(&elsewhere)
+        .await;
     let server = MockServer::start().await;
     Mock::given(method("POST"))
-        .and(path("/v1/messages"))
+        .and(path(route))
+        .respond_with(Redirecting {
+            first: read_attachment_call(protocol),
+            redirect_at,
+            status,
+            location: format!("{}{route}", elsewhere.uri()),
+            seen: AtomicUsize::new(0),
+        })
+        .mount(&server)
+        .await;
+    let mut vars = gateway_env(protocol, &server.uri(), &[("AGENT_AUTH", auth)]);
+    if auth == "none" {
+        vars.remove("AGENT_API_KEY");
+    }
+    let config = Config::from(&vars).expect("config");
+    let mut task = question("r", &format!("Read the notes. {PROMPT_MARKER}"));
+    task.file_name = "notes.txt".to_owned();
+    let result = agent_for(
+        &config,
+        Limits {
+            task_retries: retries,
+            ..limits()
+        },
+    )
+    .solve(&task, Some(confidential_attachment()))
+    .await;
+    (
+        bodies(&server).await.len(),
+        bodies(&elsewhere).await,
+        result,
+    )
+}
+
+/// Review finding GW-P1-01, reproduced on the previous commit: a 307 from
+/// the configured gateway re-sent the whole request body (prompt, tool
+/// results) to another origin, with only the credential headers removed.
+/// Now no redirect is followed: the other origin receives nothing at all.
+#[tokio::test]
+async fn redirects_never_carry_requests_to_another_destination() {
+    for (protocol, auth) in [
+        ("openai-chat", "bearer"),
+        ("openai-responses", "bearer"),
+        ("anthropic-messages", "x-api-key"),
+        ("anthropic-messages", "bearer"),
+        ("openai-chat", "none"),
+    ] {
+        // The second request carries the tool result; redirect that one.
+        let (sent, leaked, result) = redirected(protocol, auth, 307, 2, 0).await;
+        assert!(
+            leaked.is_empty(),
+            "{protocol}/{auth}: {} request(s) left the endpoint",
+            leaked.len()
+        );
+        assert_eq!(
+            sent, 2,
+            "{protocol}/{auth}: the gateway saw both requests, nothing more"
+        );
+        assert_eq!(result.status, TaskStatus::Failed, "{protocol}/{auth}");
+        let error = result.error.clone().unwrap_or_default();
+        assert!(error.contains("307"), "{protocol}/{auth}: {error}");
+        let stored = serde_json::to_string(&result).expect("serializes");
+        assert!(!stored.contains(GATEWAY_KEY));
+        assert!(
+            result.trace.iter().any(|event| matches!(event,
+                gaia_agent::agent::governor::TraceEvent::ToolResult { output, .. } if output.contains(RESULT_MARKER))),
+            "{protocol}/{auth}: the tool result was produced locally"
+        );
+    }
+}
+
+#[tokio::test]
+async fn no_redirect_status_is_followed() {
+    for status in [301, 302, 303, 307, 308] {
+        let (sent, leaked, result) = redirected("openai-chat", "bearer", status, 1, 0).await;
+        assert!(leaked.is_empty(), "{status}: followed");
+        assert_eq!(sent, 1, "{status}");
+        assert_eq!(result.status, TaskStatus::Failed, "{status}");
+    }
+}
+
+#[tokio::test]
+async fn redirect_failures_are_not_retried() {
+    // A redirect is a permanent failure, not a transient one: even with a
+    // retry allowed, the configured endpoint sees one request and the
+    // other origin none.
+    let (sent, leaked, result) = redirected("anthropic-messages", "x-api-key", 308, 1, 1).await;
+    assert!(leaked.is_empty());
+    assert_eq!(sent, 1);
+    assert_eq!(result.attempts, 1, "no retry");
+}
+
+#[tokio::test]
+async fn same_origin_redirects_are_not_followed_either() {
+    // The policy is "no redirects": a gateway must be configured with its
+    // real API root. A same-origin hop to another path is refused too.
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
         .respond_with(
-            ResponseTemplate::new(307)
-                .insert_header("location", format!("{}/v1/messages", elsewhere.uri())),
+            ResponseTemplate::new(307).insert_header("location", "/moved/v1/chat/completions"),
         )
         .mount(&server)
         .await;
-    for auth in ["x-api-key", "bearer"] {
-        let config = Config::from(&gateway_env(
-            "anthropic-messages",
-            &server.uri(),
-            &[("AGENT_AUTH", auth)],
-        ))
-        .expect("config");
-        agent_for(&config, limits())
-            .solve(&question("r", "Say ok."), None)
-            .await;
-    }
-    let followed = bodies(&elsewhere).await;
-    assert_eq!(followed.len(), 2, "the redirect was followed");
-    for (request, _) in followed {
-        assert_eq!(header(&request, "x-api-key"), None);
-        assert_eq!(header(&request, "authorization"), None);
-        assert!(!format!("{:?}", request.headers).contains(GATEWAY_KEY));
-    }
+    Mock::given(method("POST"))
+        .and(path("/moved/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_text("FINAL ANSWER: ok")))
+        .mount(&server)
+        .await;
+    let config = Config::from(&gateway_env("openai-chat", &server.uri(), &[])).expect("config");
+    let result = agent_for(&config, limits())
+        .solve(&question("s", "Say ok."), None)
+        .await;
+    assert_eq!(result.status, TaskStatus::Failed);
+    let paths: Vec<String> = bodies(&server)
+        .await
+        .iter()
+        .map(|(request, _)| request.url.path().to_owned())
+        .collect();
+    assert_eq!(paths, ["/v1/chat/completions"]);
 }
 
 #[tokio::test]

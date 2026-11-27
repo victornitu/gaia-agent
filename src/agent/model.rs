@@ -388,7 +388,9 @@ fn connect_catalog(
         reference: config.reference.clone(),
         reason: format!("no API key: set {}", config.credential_source()),
     })?;
-    let mut options = ConnectOptions::new().api_key(api_key.expose().to_owned());
+    let mut options = ConnectOptions::new()
+        .api_key(api_key.expose().to_owned())
+        .http(inference_client(&config.reference)?);
     if let Some(base_url) = base_url {
         options = options.base_url(base_url);
     }
@@ -410,9 +412,7 @@ fn connect_catalog(
 /// Anthropic-protocol request only when the remote id is the catalog id.
 /// The application prices usage itself, from [`ModelProfile`].
 ///
-/// Requests go through Rig's shared HTTP client, which follows a redirect to
-/// another origin without any credential header (`Authorization`,
-/// `x-api-key`), so a key never leaves the configured origin.
+/// Requests go through [`inference_client`], which follows no redirect.
 fn connect_endpoint(
     endpoint: &EndpointConfig,
     spec: Option<&Arc<ModelSpec>>,
@@ -456,12 +456,32 @@ fn connect_endpoint(
             )
         }
     };
-    let http = rig::catalog::Transport::default()
-        .shared()
-        .ok_or_else(|| ModelError::Connect {
-            reference: endpoint.remote_model_id.clone(),
-            reason: "this build has no HTTP client".to_owned(),
-        })?;
+    let http = rig::http_client::DynHttpClient::new(inference_client(&endpoint.remote_model_id)?);
     let facts = spec.map_or_else(ModelFacts::default, |spec| ModelFacts::new(spec.clone()));
     Ok(config.completion_model(&endpoint.remote_model_id, http, facts))
+}
+
+/// The HTTP client every inference request goes through: Rig's own reqwest
+/// adapter around a client that **follows no redirect**.
+///
+/// The configured endpoint is the only destination a request may reach. A
+/// 307 or 308 redirect re-sends the method *and body* (system prompt,
+/// conversation, tool results, images) to wherever `Location` points. Rig's
+/// shared client strips credential headers on a cross-origin hop, but still
+/// re-sends the body, so header stripping protects the key and not the data
+/// (review finding GW-P1-01). Here a 3xx reply is simply a failed request:
+/// rig-reqwest keeps a caller's client's redirect policy, reports the
+/// non-success status, and does not classify 3xx as retryable, so nothing
+/// is re-sent anywhere. Point `AGENT_BASE_URL` at the final API root.
+fn inference_client(reference: &str) -> Result<rig::http_client::ReqwestClient, ModelError> {
+    use rig::rig_reqwest::reqwest;
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map(rig::http_client::ReqwestClient::from)
+        .map_err(|error| ModelError::Connect {
+            reference: reference.to_owned(),
+            reason: format!("could not build the HTTP client: {error}"),
+        })
 }
