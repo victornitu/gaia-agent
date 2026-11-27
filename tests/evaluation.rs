@@ -1088,12 +1088,10 @@ async fn an_unreachable_server_is_not_sent() {
     let f = fixture(&server, &model, limits());
     let run_id = create(&f, vec![questions()[0].clone()]);
     run(&f, &run_id).await.expect("runs");
-    let closed = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        listener.local_addr().expect("addr").port()
-    };
+    // Port 9 is privileged and never handed out by `bind(0)`: a freed
+    // ephemeral port could be reused by a concurrent test's mock server.
     let gaia = GaiaClient::new(
-        format!("http://127.0.0.1:{closed}"),
+        "http://127.0.0.1:9".to_owned(),
         Duration::from_secs(2),
         1_000,
     )

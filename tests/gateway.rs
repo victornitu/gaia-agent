@@ -685,16 +685,12 @@ async fn provider_errors_are_redacted_charged_and_never_rerouted() {
     );
 
     // An unreachable gateway fails clearly; nothing else is contacted.
-    let closed = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("port");
-        listener.local_addr().expect("addr").port()
-    };
-    let config = Config::from(&gateway_env(
-        "openai-chat",
-        &format!("http://127.0.0.1:{closed}"),
-        &[],
-    ))
-    .expect("config");
+    // Port 9 (discard): privileged, so never handed out by `bind(0)`. An
+    // earlier version freed an ephemeral port here, which a concurrently
+    // starting mock server could receive, so this request landed in
+    // another test's server.
+    let config =
+        Config::from(&gateway_env("openai-chat", "http://127.0.0.1:9", &[])).expect("config");
     let result = agent_for(&config, limits())
         .solve(&question("d", "Say ok."), None)
         .await;
@@ -1016,37 +1012,90 @@ fn inference_configuration_is_part_of_the_experiment() {
     }
 }
 
-#[tokio::test]
-async fn strict_smoke_checks_exercise_the_configured_endpoint() {
-    let server = MockServer::start().await;
-    // The completion check expects `ready`; the tool check a calculator
-    // call, then 391. Route by what the request asks.
-    struct Smoke;
-    impl Respond for Smoke {
-        fn respond(&self, request: &Request) -> ResponseTemplate {
-            let body = String::from_utf8_lossy(&request.body);
-            let reply = if body.contains("connectivity check") {
-                chat_text("FINAL ANSWER: ready")
-            } else if body.contains("\"tool\"") {
-                chat_text("FINAL ANSWER: 391")
-            } else {
-                chat_tool_call()
-            };
-            ResponseTemplate::new(200).set_body_json(reply)
-        }
+/// A scripted gateway for the smoke checks. `honest` reads the random
+/// challenge code out of the tool result in the follow-up request and
+/// returns it, a real round trip; otherwise it answers with a guess and
+/// never calls the tool.
+struct SmokeGateway {
+    protocol: &'static str,
+    honest: bool,
+}
+
+impl Respond for SmokeGateway {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let body = String::from_utf8_lossy(&request.body);
+        let code = regex::Regex::new(r"SMK-[A-Z0-9]{10}")
+            .ok()
+            .and_then(|pattern| pattern.find(&body).map(|found| found.as_str().to_owned()));
+        let reply = if body.contains("connectivity check") {
+            final_text(self.protocol, "FINAL ANSWER: ready")
+        } else if !self.honest {
+            final_text(self.protocol, "FINAL ANSWER: SMK-GUESSGUESS")
+        } else if let Some(code) = code {
+            final_text(self.protocol, &format!("FINAL ANSWER: {code}"))
+        } else {
+            read_attachment_call(self.protocol)
+        };
+        ResponseTemplate::new(200).set_body_json(reply)
     }
+}
+
+async fn smoke_app(
+    protocol: &'static str,
+    honest: bool,
+    data: &std::path::Path,
+) -> (MockServer, gaia_agent::app::App) {
+    let server = MockServer::start().await;
     Mock::given(method("POST"))
-        .and(path("/v1/chat/completions"))
-        .respond_with(Smoke)
+        .and(path(route_of(protocol)))
+        .respond_with(SmokeGateway { protocol, honest })
         .mount(&server)
         .await;
-    let data = tempfile::tempdir().expect("tempdir");
-    let mut vars = gateway_env("openai-chat", &server.uri(), &[]);
-    vars.insert(
-        "DATA_DIR".to_owned(),
-        data.path().to_string_lossy().into_owned(),
-    );
+    let mut vars = gateway_env(protocol, &server.uri(), &[]);
+    vars.insert("DATA_DIR".to_owned(), data.to_string_lossy().into_owned());
     let app = gaia_agent::app::App::new(Config::from(&vars).expect("config")).expect("app");
+    (server, app)
+}
+
+#[tokio::test]
+async fn strict_tool_round_trips_pass_on_every_protocol() {
+    let data = tempfile::tempdir().expect("tempdir");
+    for protocol in PROTOCOLS {
+        let (server, app) = smoke_app(protocol, true, data.path()).await;
+        let reports = gaia_agent::smoke::run(&app, &["tool-calling".to_owned()], Some(0.5), true)
+            .await
+            .expect("runs");
+        assert!(
+            gaia_agent::smoke::strict_failures(&reports).is_empty(),
+            "{protocol}: {reports:#?}"
+        );
+        let evidence = reports[0].evidence.clone().expect("evidence");
+        assert!(evidence.passed(), "{protocol}: {evidence:?}");
+        assert_eq!(
+            bodies(&server).await.len(),
+            2,
+            "{protocol}: two model requests"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_correct_looking_answer_without_a_round_trip_fails_strict_mode() {
+    let data = tempfile::tempdir().expect("tempdir");
+    let (_server, app) = smoke_app("openai-chat", false, data.path()).await;
+    let reports = gaia_agent::smoke::run(&app, &["tool-calling".to_owned()], Some(0.5), true)
+        .await
+        .expect("runs");
+    assert_eq!(reports[0].outcome, gaia_agent::smoke::Outcome::Responded);
+    assert!(!gaia_agent::smoke::strict_failures(&reports).is_empty());
+    let evidence = reports[0].evidence.clone().expect("evidence");
+    assert!(!evidence.tool_call_received && !evidence.expected_answer_matched);
+}
+
+#[tokio::test]
+async fn strict_smoke_checks_exercise_the_configured_endpoint() {
+    let data = tempfile::tempdir().expect("tempdir");
+    let (server, app) = smoke_app("openai-chat", true, data.path()).await;
     let capabilities = vec!["completion".to_owned(), "tool-calling".to_owned()];
     let reports = gaia_agent::smoke::run(&app, &capabilities, Some(0.5), true)
         .await
@@ -1525,4 +1574,19 @@ async fn model_capacity_is_distinct_from_the_task_token_budget() {
         "{:?}",
         stops(&result)
     );
+}
+
+#[tokio::test]
+async fn consecutive_smoke_reports_are_all_kept() {
+    let data = tempfile::tempdir().expect("tempdir");
+    let (_server, app) = smoke_app("openai-chat", true, data.path()).await;
+    for _ in 0..5 {
+        gaia_agent::smoke::run(&app, &["calculator".to_owned()], None, true)
+            .await
+            .expect("runs");
+    }
+    let saved = std::fs::read_dir(data.path().join("smoke"))
+        .expect("dir")
+        .count();
+    assert_eq!(saved, 5, "no report overwrote another");
 }

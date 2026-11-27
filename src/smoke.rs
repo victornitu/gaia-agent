@@ -46,6 +46,12 @@ pub const CAPABILITIES: [&str; 11] = [
 /// Listed separately: it is the most expensive and the slowest.
 pub const VIDEO: &str = "video";
 
+/// Deadline for a direct secondary-service call (transcription, video).
+/// Model checks run under the agent's own task deadline instead. These
+/// clients have no request timeout of their own, so without it a stalled
+/// provider would hang the command.
+const SERVICE_DEADLINE: Duration = Duration::from_secs(120);
+
 /// A short, public, non-GAIA video: "Me at the zoo", the first YouTube
 /// upload (2005), 19 seconds.
 const PUBLIC_VIDEO: &str = "https://www.youtube.com/watch?v=jNQXAC9IVRw";
@@ -89,6 +95,129 @@ pub struct SmokeReport {
     pub endpoint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remote_model_id: Option<String>,
+    /// The tool round-trip check's step-by-step evidence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<RoundTrip>,
+}
+
+/// The attachment the tool round-trip check reads.
+const CHALLENGE_FILE: &str = "smoke-challenge.txt";
+
+/// A random, non-secret verification code, e.g. `SMK-7Q2X9LP4DK`.
+fn challenge_code() -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let random: [u8; 10] = rand::random();
+    let suffix: String = random
+        .iter()
+        .map(|byte| char::from(ALPHABET[usize::from(*byte) % ALPHABET.len()]))
+        .collect();
+    format!("SMK-{suffix}")
+}
+
+fn challenge_text(code: &str) -> String {
+    format!(
+        "Synthetic file generated for a gaia-agent smoke check. It is not a credential.\n\
+         Verification code: {code}\n"
+    )
+}
+
+/// Codes compare without case or separators, so `smk-7q2x...` matches.
+fn same_code(answer: &str, code: &str) -> bool {
+    let normalize = |text: &str| -> String {
+        text.chars()
+            .filter(char::is_ascii_alphanumeric)
+            .map(|c| c.to_ascii_uppercase())
+            .collect()
+    };
+    !answer.trim().is_empty() && normalize(answer) == normalize(code)
+}
+
+/// Evidence that a tool round trip really happened, read from the trace
+/// the governor records: every step must be present, in order.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct RoundTrip {
+    /// The model's response contained a typed call to the tool.
+    pub tool_call_received: bool,
+    /// The call was dispatched and the tool succeeded.
+    pub tool_execution_succeeded: bool,
+    /// The successful result carried the challenge value.
+    pub tool_result_returned: bool,
+    /// The model answered again after that result (a further request with
+    /// the result in its conversation).
+    pub subsequent_model_request: bool,
+    pub expected_answer_matched: bool,
+    pub usage_complete: bool,
+}
+
+impl RoundTrip {
+    pub fn of(
+        trace: &[TraceEvent],
+        tool: &str,
+        challenge: &str,
+        answer: Option<&str>,
+        usage_complete: bool,
+    ) -> Self {
+        let call_received = trace.iter().position(|event| {
+            matches!(event, TraceEvent::ModelCall { tool_calls, .. } if tool_calls.iter().any(|name| name == tool))
+        });
+        let dispatched = call_received.and_then(|start| {
+            trace[start..]
+                .iter()
+                .position(
+                    |event| matches!(event, TraceEvent::ToolCall { name, .. } if name == tool),
+                )
+                .map(|offset| start + offset)
+        });
+        let succeeded = dispatched.and_then(|start| {
+            trace[start..]
+                .iter()
+                .position(|event| {
+                    matches!(event, TraceEvent::ToolResult { name, ok: true, .. } if name == tool)
+                })
+                .map(|offset| start + offset)
+        });
+        let returned = succeeded.filter(|index| {
+            matches!(&trace[*index], TraceEvent::ToolResult { output, .. } if output.contains(challenge))
+        });
+        let subsequent = returned.is_some_and(|index| {
+            trace[index + 1..]
+                .iter()
+                .any(|event| matches!(event, TraceEvent::ModelCall { .. }))
+        });
+        Self {
+            tool_call_received: call_received.is_some(),
+            tool_execution_succeeded: succeeded.is_some(),
+            tool_result_returned: returned.is_some(),
+            subsequent_model_request: subsequent,
+            expected_answer_matched: answer.is_some_and(|answer| same_code(answer, challenge)),
+            usage_complete,
+        }
+    }
+
+    pub fn passed(&self) -> bool {
+        self.missing().is_empty()
+    }
+
+    /// The steps that were not observed.
+    pub fn missing(&self) -> Vec<&'static str> {
+        [
+            (self.tool_call_received, "no typed tool call"),
+            (self.tool_execution_succeeded, "the tool did not succeed"),
+            (
+                self.tool_result_returned,
+                "no tool result with the challenge",
+            ),
+            (
+                self.subsequent_model_request,
+                "no model request after the tool result",
+            ),
+            (self.expected_answer_matched, "wrong answer"),
+            (self.usage_complete, "usage incomplete"),
+        ]
+        .into_iter()
+        .filter_map(|(seen, label)| (!seen).then_some(label))
+        .collect()
+    }
 }
 
 struct Check<'a> {
@@ -117,6 +246,7 @@ fn report(
         output_tokens: None,
         estimated_cost_usd: Some(0.0),
         limitations: String::new(),
+        evidence: None,
         protocol: None,
         endpoint: None,
         remote_model_id: None,
@@ -249,7 +379,7 @@ impl Check<'_> {
         question: &str,
         attachment: Option<Attachment>,
         pass: impl Fn(&str) -> bool,
-        extra: impl Fn(&TaskResult) -> Option<String>,
+        inspect: impl FnOnce(&TaskResult, &mut SmokeReport),
     ) -> SmokeReport {
         let (present, key) = self.model_key();
         let mut out = report(capability, self.model_provider(), &key, true, expected);
@@ -282,10 +412,7 @@ impl Check<'_> {
         };
         let result = agent.solve(&question, attachment).await;
         Self::from_task(&mut out, &result, pass);
-        if let Some(problem) = extra(&result) {
-            out.outcome = Outcome::Responded;
-            out.detail.push_str(&format!("; {problem}"));
-        }
+        inspect(&result, &mut out);
         self.charge(out.estimated_cost_usd);
         out
     }
@@ -306,22 +433,41 @@ impl Check<'_> {
                     "This is a connectivity check. Do not use any tool. Reply with the single word ready.",
                     None,
                     |answer| answer.eq_ignore_ascii_case("ready"),
-                    |_| None,
+                    |_, _| {},
                 )
                 .await
             }
             "tool-calling" => {
+                // A fresh, unpredictable, non-secret code the model can only
+                // learn through a tool round trip (GW-P2-02).
+                let code = challenge_code();
+                let attachment = Attachment {
+                    file_name: CHALLENGE_FILE.to_owned(),
+                    content_type: Some("text/plain".to_owned()),
+                    bytes: bytes::Bytes::from(challenge_text(&code)),
+                };
+                let expected = code.clone();
                 self.model_check(
                     "tool-calling",
-                    "a typed calculator tool call, its result sent back in a second turn, then `FINAL ANSWER: 391`, with usage reported",
-                    "This is a tool-calling check. Use the calculator tool to compute 17 * 23, then give the result.",
-                    None,
-                    |answer| answer == "391",
-                    |result| {
-                        (!result.trace.iter().any(|event| {
-                            matches!(event, TraceEvent::ToolCall { name, .. } if name == "calculator")
-                        }))
-                        .then(|| "the calculator tool was not called".to_owned())
+                    "a typed read_attachment call, its successful result returned to the model, a further model request, then the file's random verification code as the answer, with usage reported",
+                    "This is a tool round-trip check. The attached file contains a randomly generated verification code that you cannot know without reading the file. Use the read_attachment tool to read it, then give the verification code, exactly as written, as your final answer.",
+                    Some(attachment),
+                    move |answer| same_code(answer, &expected),
+                    move |result, out| {
+                        let evidence = RoundTrip::of(
+                            &result.trace,
+                            "read_attachment",
+                            &code,
+                            result.answer.as_deref(),
+                            result.accounting.complete,
+                        );
+                        if out.outcome == Outcome::Passed && !evidence.passed() {
+                            out.outcome = Outcome::Responded;
+                        }
+                        if !evidence.passed() {
+                            out.detail.push_str(&format!("; round trip incomplete: {}", evidence.missing().join(", ")));
+                        }
+                        out.evidence = Some(evidence);
                     },
                 )
                 .await
@@ -352,7 +498,7 @@ impl Check<'_> {
                     "This is an image check. The attached image shows one large coloured square on a white background. What colour is the square? Answer with one lowercase word.",
                     Some(image),
                     |answer| answer.eq_ignore_ascii_case("red"),
-                    |_| None,
+                    |_, _| {},
                 )
                 .await
             }
@@ -621,7 +767,13 @@ impl Check<'_> {
         };
         out.estimated_cost_usd = Some(price);
         self.charge(Some(price));
-        match transcriber.transcribe(tone_wav(), "smoke-tone.wav").await {
+        match tokio::time::timeout(
+            SERVICE_DEADLINE,
+            transcriber.transcribe(tone_wav(), "smoke-tone.wav"),
+        )
+        .await
+        .unwrap_or_else(|_| Err(deadline_exceeded()))
+        {
             Ok(text) => {
                 out.outcome = Outcome::Passed;
                 out.detail = format!("response text: `{}`", clip(&text));
@@ -661,12 +813,15 @@ impl Check<'_> {
         };
         out.estimated_cost_usd = Some(price);
         self.charge(Some(price));
-        match analyzer
-            .ask(
+        match tokio::time::timeout(
+            SERVICE_DEADLINE,
+            analyzer.ask(
                 PUBLIC_VIDEO,
                 "Which animals can be seen in this video? Answer in one short sentence.",
-            )
-            .await
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| Err(deadline_exceeded()))
         {
             Ok(answer) => {
                 out.outcome = if answer.to_lowercase().contains("elephant") {
@@ -680,6 +835,15 @@ impl Check<'_> {
         }
         out
     }
+}
+
+/// A timed-out paid call: its estimated cost stays charged (it may have
+/// been billed).
+fn deadline_exceeded() -> crate::tools::ToolError {
+    crate::tools::ToolError::Unavailable(format!(
+        "no response within {}s; the call may still have been billed",
+        SERVICE_DEADLINE.as_secs()
+    ))
 }
 
 fn offline_calculator() -> SmokeReport {
@@ -925,11 +1089,22 @@ fn persist(
         .sum();
     let directory = app.config.data_dir.join("smoke");
     std::fs::create_dir_all(&directory)?;
+    // Millisecond time plus a random suffix, created exclusively: rapid
+    // consecutive runs (one per protocol) never overwrite each other.
     let path = directory.join(format!(
-        "{}.json",
-        chrono::Utc::now().format("%Y%m%dT%H%M%SZ")
+        "{}-{:08x}.json",
+        chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ"),
+        rand::random::<u32>()
     ));
-    std::fs::write(&path, serde_json::to_vec_pretty(reports)?)?;
+    {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        file.write_all(&serde_json::to_vec_pretty(reports)?)?;
+        file.sync_all()?;
+    }
     if json {
         println!("{}", serde_json::to_string_pretty(reports)?);
     } else {
@@ -987,6 +1162,33 @@ fn print_report(report: &SmokeReport) {
         "    duration:      {} ms; tokens: {tokens}; estimated cost: {cost}",
         report.duration_ms
     );
+    if let Some(evidence) = &report.evidence {
+        let yes = |seen: bool| if seen { "yes" } else { "NO" };
+        println!(
+            "    tool call received:        {}",
+            yes(evidence.tool_call_received)
+        );
+        println!(
+            "    tool execution successful: {}",
+            yes(evidence.tool_execution_succeeded)
+        );
+        println!(
+            "    tool result returned:      {}",
+            yes(evidence.tool_result_returned)
+        );
+        println!(
+            "    subsequent model request:  {}",
+            yes(evidence.subsequent_model_request)
+        );
+        println!(
+            "    expected answer matched:   {}",
+            yes(evidence.expected_answer_matched)
+        );
+        println!(
+            "    usage complete:            {}",
+            yes(evidence.usage_complete)
+        );
+    }
     if !report.limitations.is_empty() {
         println!("    limitations:   {}", report.limitations);
     }
@@ -1009,6 +1211,118 @@ mod tests {
         let wav = tone_wav();
         assert_eq!(wav.len(), 44 + 32_000);
         assert_eq!(attachments::detect("x.wav", None, &wav), FileKind::Audio);
+    }
+
+    const CODE: &str = "SMK-7Q2X9LP4DK";
+
+    fn model_call(tool_calls: &[&str]) -> TraceEvent {
+        TraceEvent::ModelCall {
+            at_ms: 0,
+            turn: 0,
+            input_tokens: Some(10),
+            output_tokens: Some(5),
+            text: None,
+            tool_calls: tool_calls.iter().map(|name| (*name).to_owned()).collect(),
+        }
+    }
+
+    fn tool_call() -> TraceEvent {
+        TraceEvent::ToolCall {
+            at_ms: 0,
+            turn: 0,
+            name: "read_attachment".to_owned(),
+            args: "{}".to_owned(),
+        }
+    }
+
+    fn tool_result(ok: bool, output: &str) -> TraceEvent {
+        TraceEvent::ToolResult {
+            at_ms: 0,
+            turn: 0,
+            name: "read_attachment".to_owned(),
+            ok,
+            output: output.to_owned(),
+        }
+    }
+
+    fn evidence(trace: &[TraceEvent], answer: Option<&str>, usage: bool) -> RoundTrip {
+        RoundTrip::of(trace, "read_attachment", CODE, answer, usage)
+    }
+
+    fn full_trace() -> Vec<TraceEvent> {
+        vec![
+            model_call(&["read_attachment"]),
+            tool_call(),
+            tool_result(true, &format!("Verification code: {CODE}")),
+            model_call(&[]),
+        ]
+    }
+
+    #[test]
+    fn a_complete_round_trip_passes() {
+        let round_trip = evidence(&full_trace(), Some("smk-7q2x9lp4dk"), true);
+        assert!(round_trip.passed(), "{:?}", round_trip.missing());
+    }
+
+    #[test]
+    fn superficial_successes_do_not_pass() {
+        // The right answer without any tool call.
+        let none = evidence(&[model_call(&[])], Some(CODE), true);
+        assert!(!none.tool_call_received && !none.passed());
+        // A call whose execution failed.
+        let failed = evidence(
+            &[
+                model_call(&["read_attachment"]),
+                tool_call(),
+                tool_result(false, "invalid arguments"),
+                model_call(&[]),
+            ],
+            Some(CODE),
+            true,
+        );
+        assert!(!failed.tool_execution_succeeded && !failed.passed());
+        // A call denied by policy (recorded as PolicyDenied, not a result).
+        let denied = evidence(
+            &[
+                model_call(&["read_attachment"]),
+                tool_call(),
+                TraceEvent::PolicyDenied {
+                    at_ms: 0,
+                    turn: 0,
+                    name: "read_attachment".to_owned(),
+                    reason: "refused".to_owned(),
+                },
+                model_call(&[]),
+            ],
+            Some(CODE),
+            true,
+        );
+        assert!(!denied.passed());
+        // A result, but no model request after it.
+        let mut trace = full_trace();
+        trace.pop();
+        let unanswered = evidence(&trace, Some(CODE), true);
+        assert!(!unanswered.subsequent_model_request && !unanswered.passed());
+        // A result that did not carry the challenge.
+        let mut trace = full_trace();
+        trace[2] = tool_result(true, "an unrelated file");
+        assert!(!evidence(&trace, Some(CODE), true).tool_result_returned);
+        // A wrong answer.
+        let wrong = evidence(&full_trace(), Some("SMK-AAAAAAAAAA"), true);
+        assert!(!wrong.expected_answer_matched && !wrong.passed());
+        assert!(!evidence(&full_trace(), Some(""), true).passed());
+        // Usage incomplete.
+        let usage = evidence(&full_trace(), Some(CODE), false);
+        assert_eq!(usage.missing(), ["usage incomplete"]);
+    }
+
+    #[test]
+    fn challenge_codes_are_fresh_and_readable() {
+        let (a, b) = (challenge_code(), challenge_code());
+        assert_ne!(a, b);
+        assert!(a.starts_with("SMK-") && a.len() == 14);
+        assert!(challenge_text(&a).contains(&a));
+        assert!(!crate::redact::Redactor::default().contains_protected(&challenge_text(&a)));
     }
 
     #[tokio::test]
