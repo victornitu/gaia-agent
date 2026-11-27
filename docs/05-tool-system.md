@@ -59,8 +59,8 @@ Example: `{"url":"https://example.org/report.pdf","find":"veterinarian"}` → `{
 | --- | --- |
 | Input | `{operation: "evaluate" \| "days_between" \| "add_days", expression?, date?, other_date?, days?}` |
 | Output | `{result: string}` |
-| Semantics | evalexpr: integers are exact i64 (`7/2 = 3`), a decimal point makes the value f64. Dates are proleptic Gregorian, via chrono. |
-| Errors | `InvalidArgs` (syntax, missing fields, expressions over 2,000 chars, bad dates) |
+| Semantics | Our own closed parser (R2-S06): `+ - * / % ^`, parentheses, `sqrt cbrt ln log log10 log2 exp abs floor ceil round trunc min max pow sin cos tan asin acos atan`, `pi`, `e`. Integers are exact 128-bit; `7/2 = 3.5` (exact when divisible); integer powers are exact; a decimal point or exponent makes the value f64. `^` is right-associative and binds tighter than unary minus. Dates are proleptic Gregorian, via chrono. |
+| Errors | `InvalidArgs` (syntax, unknown names, division by zero, overflow, domain errors, non-finite results, missing fields, expressions over 2,000 chars or 64 nesting levels, bad dates) |
 | Side effects | None; no variables persist between calls |
 | Tests | `tools::calculator::tests` |
 
@@ -102,9 +102,9 @@ Example: `{"url":"https://example.org/report.pdf","find":"veterinarian"}` → `{
 | | |
 | --- | --- |
 | Input | `{fen}` |
-| Output | `{side_to_move, in_check, legal_moves[], checking_moves[], captures[], mate_in_1[], mate_in_2[]}` in SAN |
-| How | `shakmaty` rules; exhaustive 3-ply search for forced mate in 2 on the blocking pool |
-| Errors | `InvalidArgs` (FEN syntax, illegal position such as no kings) |
+| Output | `{side_to_move, in_check, legal_moves[], checking_moves[], captures[], mate_in_1[], mate_in_2[], search_complete}` in SAN |
+| How | `cozy-chess` (MIT) rules and validation; SAN naming and an exhaustive 3-ply mate-in-2 search are our own, on the blocking pool, capped at 2 million positions (`search_complete: false` when the cap is hit) |
+| Errors | `InvalidArgs` (FEN syntax; illegal position: no or two kings, pawns on the back rank, the side not to move in check, bad castling rights) |
 | Why it exists | Reading the board from an image is the model's job. Whether a move is legal or forces mate is a rules question, so a rules engine answers it. |
 
 ## Cross-cutting: integrity, metering and provenance

@@ -1,6 +1,6 @@
 # 16 — Limitations and roadmap
 
-Updated after the [independent review](17-independent-review-and-remediation.md).
+Updated after the [first](17-independent-review-and-remediation.md) and [second](19-second-independent-review.md) independent reviews.
 
 ## Limitations
 
@@ -9,11 +9,11 @@ Updated after the [independent review](17-independent-review-and-remediation.md)
 | Evidence | No live run and no official score; the course's certificate threshold ("30% or higher on the benchmark", Unit 4 introduction page) has not been reached or verified |
 | Scoring | The server's score formula (denominator, unit) is not public; the app shows it verbatim and derives ratios with explicit denominators |
 | Cost | Estimates from catalog list prices and reported usage; abandoned requests may be billed; secondary-service prices are operator estimates; only a provider-side limit bounds real spend |
-| Budgets | Token and cost caps act on projections and can overshoot by one request |
+| Budgets | Token and combined cost caps act on projections and can overshoot by one request; interrupted attempts are charged their full reservation (conservative, may over-state) |
 | Integrity | Recognisable routes to benchmark answers are blocked; arbitrary pages cannot be classified |
 | Submission | At most one acquisition per decision, never automatic repeats, but exactly-once delivery is impossible without an idempotency key in the API |
-| Sandbox | Pure Python only (no pandas or numpy); verified on arm64 (macOS, Linux); amd64 is the deployment target |
-| Parsers | No per-parser memory cap; legacy xls, xlsb and ods are read as whole ranges; a hung parser keeps its thread |
+| Sandbox | Pure Python only (no pandas or numpy); see [11](11-testing.md#second-review-baseline) for amd64 |
+| Parsers | No per-parser memory cap; a hung parser keeps its thread; legacy xls, xlsb and ods are refused (not needed by the benchmark) |
 | Video | Depends on Gemini accepting YouTube URLs; no frame extraction or transcript fallback |
 | Images | Board reading relies on the model's vision; no OCR tool |
 | Spreadsheets | Cell values only: formatting (colours, fonts) is lost |
@@ -21,17 +21,19 @@ Updated after the [independent review](17-independent-review-and-remediation.md)
 | Sessions | In memory, single replica; a restart signs users out (`SPACE_SIGNING_SECRET` is unused) |
 | Locks | Advisory `flock` assumes a local filesystem |
 | Persistence | Ephemeral disk on Spaces unless a Storage Bucket is mounted |
-| Provenance | Source commit is `unknown` in images built by Hugging Face (no build arguments) |
+| Provenance | The build-content digest is always recorded; the Git commit is `unknown` in images built by Hugging Face (no build arguments). A digest identifies sources, not a reproducible binary |
+| Live checks | `smoke` checks for the model, search, transcription and video have not been run (no credentials) |
+| Calculator | A closed arithmetic language: no variables, units or symbolic algebra (use `run_python`) |
 | Providers | Only Anthropic is the intended default; other vendors share the same code path but are untested |
 | Auth | Live OIDC against huggingface.co is untested (tested against a mock provider) |
-| Licensing | `evalexpr` (AGPL-3.0-only) and `shakmaty` (GPL-3.0-or-later) under a crate declared Apache-2.0: owner decision pending (S-06) |
+| Licensing | Resolved: permissive dependencies only; three crates declare MIT without publishing a licence text (standard text used, labelled). Not legal advice |
 
 ## Roadmap
 
-1. **Resolve S-06** (owner): relicense, or replace the calculator and chess crates.
-2. **Run the benchmark** (owner): provider smoke tests, the three-question controlled evaluation, then the full run; fill in [13-benchmark-results](13-benchmark-results.md).
+1. **Run the benchmark** (owner): stages B–G in [13-benchmark-results](13-benchmark-results.md); then turn attention to answer quality.
+2. **Native amd64 CI run** of `scripts/check.sh` (procedure in [11](11-testing.md#native-amd64-validation-procedure)).
 3. **Replay tests** with `rig-cassette`, recording one real run so prompt and budget changes become regression-testable for free.
-4. **Parser isolation**: run document parsers in a subprocess with an rlimit (memory and CPU), or a wasm build of the parsers; stream xls and ods.
+4. **Parser isolation**: run document parsers in a subprocess with an rlimit (memory and CPU), or a wasm build of the parsers.
 5. **Wayback tool** (`archive.org/wayback/available`) for "as of" questions about non-Wikipedia pages.
 6. **Spreadsheet formatting**: parse `styles.xml` for fill colours.
 7. **Verification pass**: a tool-free check of the answer against the question's constraints.
@@ -45,6 +47,8 @@ Updated after the [independent review](17-independent-review-and-remediation.md)
 | Item | Priority | Why deferred |
 | --- | --- | --- |
 | Parser subprocess isolation | P2 | Architectural; current bounds documented |
-| Streaming legacy spreadsheet formats | P3 | Not supported by calamine; GAIA attachments seen so far are xlsx |
+| Legacy spreadsheet formats | — | Refused instead (R2-SEC-2) |
+| Idempotent submission | — | Needs an idempotency key in the scoring API |
+| Multi-host storage | — | Local JSON files and `flock` are sufficient for one Space; a shared database would be a redesign |
 | Signed sessions | P3 | Single replica; documented |
 | Model routing, multi-agent, RAG | — | Out of scope for a corrective pass |

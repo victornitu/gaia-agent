@@ -68,7 +68,7 @@ Request 1 has two more messages: the assistant's tool call and the user-role too
 
 **Exercise:** add a `percent_change` operation with a test. Then delete `map_error` and observe in an agent test that the model loses the useful message.
 
-**Check yourself:** Why does `7 / 2` return `3`? Is that the right choice for GAIA?
+**Check yourself:** `7 / 2` returns `3.5`, but `8 / 2` returns `4` (an exact integer). Why is that better for GAIA than truncating integer division (what the earlier evaluator did), and better than always returning a float?
 
 ## 4. Connecting several tools
 
@@ -231,6 +231,32 @@ Measure completion rate, tool failure rate and cost locally. **Submit only when 
 
 **Run:** `scripts/check.sh`, the full offline gate with the sandbox required.
 
-**Exercise:** pick one guarantee from the register (G1–G20). Write a test that would fail if its *enforcer* were removed. Then remove the enforcer temporarily and watch the test fail.
+**Exercise:** pick one guarantee from the register (G1–G23). Write a test that would fail if its *enforcer* were removed. Then remove the enforcer temporarily and watch the test fail.
 
 **Check yourself:** why did the race in P1-04 never reproduce, and why is that not evidence that it was harmless?
+
+## 17. Learning from a second review
+
+**Read:** lessons A–H at the end of [18](18-lessons-from-independent-review.md#second-review-lessons), then [19](19-second-independent-review.md).
+
+**Concepts:**
+- A budget is enforced where the decision to spend is made, not where spend is reported (`TaskLedger`).
+- Write intent before effect; recovery must never under-state what an effect might have cost (attempt starts, reconciliation).
+- One authority per fact; everything else is derived (attempt history, effective result).
+- Read *after* locking; anything read before is a hint.
+- "Not now" is not "never": wait on the event that frees capacity.
+- An error reading a record that authorises an action must lead to "deny".
+- Identify builds by content; record identity on every unit of work.
+- Licences are a property of the distributed artefact.
+
+**Run:**
+
+```bash
+cargo test --test recovery a_killed_process -- --nocapture   # a real SIGKILL and what the disk keeps
+cargo test --test ledger                                     # combined admission
+cargo run -- smoke --capability calculator --capability chess --capability python
+```
+
+**Exercise:** in `TaskLedger::acquire`, remove `state.answer_reserve_usd` from the comparison and run `cargo test --test ledger`. Which test fails, and what would have happened in a real task?
+
+**Check yourself:** the crash test kills its child with `SIGKILL` instead of cancelling a future. What could an `async` cancellation have hidden?

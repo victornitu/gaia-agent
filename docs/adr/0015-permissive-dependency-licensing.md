@@ -1,0 +1,24 @@
+# ADR-0015 — Permissive dependency licensing
+
+- **Status:** Accepted (2026-11-27, owner decision on finding S-06 / R2-S06)
+- **Context:**
+  - The project declares Apache-2.0.
+  - `cargo deny` showed two copyleft dependencies: `evalexpr` 14 (AGPL-3.0-only, calculator) and `shakmaty` 0.30 (GPL-3.0-or-later, chess). Its policy named them as exceptions.
+  - Distributing the binary or the Docker image under Apache-2.0 alone was therefore not compatible with their terms.
+  - The owner wants to keep permissive reuse open (education, open source, commercial products).
+- **Decision:**
+  - Keep **Apache-2.0** and allow only permissive dependency licences (`deny.toml` allow-list, **no exceptions**).
+  - Replace the calculator crate with a small closed parser of our own. The maintained permissive alternatives were stale (`fasteval` 2020, `meval` 2018) and the needed language is small.
+  - Replace the chess crate with `cozy-chess` 0.3.4 (MIT), pinned exactly. SAN naming and the mate search are our own code; no copyleft code was consulted or copied.
+  - Ship the official `LICENSE` and a generated `THIRD-PARTY-NOTICES.txt` (every crate in the binary for the Docker targets, their licence texts, and the bundled CPython WebAssembly runtime's components) in the repository and in the image. `scripts/check.sh` fails if the notices are stale.
+- **Alternatives:**
+  - Relicense the project under AGPL-3.0-or-later: rejected by the owner (it would restrict reuse).
+  - Keep the exceptions: not compliant.
+  - Use `fasteval` or `meval`: permissive, but unmaintained and without exact integers.
+  - Use Stockfish or another engine: GPL.
+- **Consequences:**
+  - The calculator's semantics changed (`7/2 = 3.5`, exact integer powers): a correction, recorded in the tracker.
+  - A new copyleft dependency fails the quality gate.
+  - Three crates declare MIT without publishing a licence text; the notices use the standard MIT text and say so.
+  - This is policy verification, not legal advice.
+- **References:** [19 § R2-S06](../19-second-independent-review.md#r2-s06--dependency-licensing-owner-decision-keep-apache-20), [18 § H](../18-lessons-from-independent-review.md#h-compiling-and-passing-audits-is-not-licence-compliance), `deny.toml`, `scripts/third-party-notices.py`.

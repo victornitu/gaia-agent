@@ -106,3 +106,39 @@ A throwaway test file ran the findings against the unfixed code:
 ### Outcome
 
 All confirmed P1 and P2 findings are resolved. 160 tests pass on macOS arm64 and Linux arm64. The arm64 and amd64 images build and pass smoke tests. Still no live run, no deployment, no submission: those need credentials and owner approval.
+
+## Second corrective pass (second independent review, 2026-11-27)
+
+### Baseline
+
+HEAD `e6287bd`, identical to `origin/rust-rig-agent`, clean tree, 160 tests passing. The reviewer had read the pushed branch.
+
+### Reproducing first, on the old commit
+
+A worktree of `e6287bd` in the session scratchpad got a throwaway test file with four reproductions: the combined spend ($0.11 against a $0.10 cap), the re-billed task after a partial write, the unreadable directory read as empty, and a rejected retry hiding an uncertain submission. All four reproduced. Two findings could not be shown that way: the crash gap (by inspection: nothing was written before the result) and the recovery race (needs an interleaving hook). Their new tests demonstrate the corrected behaviour instead.
+
+### Decisions taken while fixing
+
+- **One ledger, not a third counter.** The governor kept its token and call limits; all money moved into `TaskLedger`, which the tools already reached through `TaskContext`. That replaced `ServiceMeter` without adding a layer.
+- **Charge unreported usage instead of stopping.** A request with no usage report is charged its projection; partial reports are filled from the projection. Under `refuse`, a response with *no* usage still stops further requests. Keeping that rule kept an existing test's meaning instead of weakening it.
+- **Derive, don't reconcile.** Making the history the only authority was smaller and safer than a reconciliation step between two files.
+- **Wait on completions, not on a timer.** The dispatcher has a `FuturesUnordered` and three admission outcomes. A `Notify`-based design was considered and rejected: the dispatcher is the only admitter, so the next completion is the only event that can change the answer.
+- **Fault injection over permissions.** `chmod 000` does nothing under root (the Docker test container), so named fault points give deterministic fail-closed tests.
+- **A crash test that really crashes.** The test binary re-executes itself and the parent sends `SIGKILL`.
+- **Our own calculator parser.** `fasteval` and `meval` are permissive but unmaintained since 2020 and 2018, and neither has exact integers. The grammar the agent needs fits in about 300 lines. Two behaviours changed deliberately: `7/2 = 3.5` and exact integer powers.
+- **`cozy-chess` plus our own SAN.** It validates positions more strictly than the previous engine. Three of my new test positions were illegal (the side not to move in check), and so was one disambiguation fixture: fixture mistakes, not engine bugs.
+
+### Things that went wrong in this session
+
+- I first ran a live smoke check with `--max-cost-usd 0.05`. The permission system refused it: setting a spending envelope is the owner's decision even when no key is configured. I re-ran with only the free checks.
+- Several test expectations of mine were wrong at first: one about the forced answer (it *was* admitted, correctly), the chess positions above, and a price-change test that was more convoluted than needed. Each was fixed by correcting the test after checking the code's behaviour by hand, never by loosening the code.
+- 23 crates publish no licence file in their package; three have none upstream either. The notices generator fails loudly on such crates instead of omitting them, which is how they were found.
+
+### Findings beyond the review
+
+- **R2-SEC-1:** recorded `sources` (queries and URLs written by the model) were not redacted. A test now shows the leak with the fix reverted.
+- **Submission classification:** every 4xx used to count as "not recorded"; the API documents only 400, 404 and 422.
+
+### Outcome
+
+All second-review findings are resolved or documented ([19](19-second-independent-review.md)). 215 tests pass, with none skipped, on macOS arm64 and in a Linux arm64 container; amd64 results are in [11](11-testing.md#second-review-baseline). Still no live model run, deployment or submission: those need credentials and the owner's approval.

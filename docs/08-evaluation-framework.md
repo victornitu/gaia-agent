@@ -2,10 +2,10 @@
 
 ## Concepts
 
-- A **run** is a frozen list of questions, stored as `data/runs/<run_id>/run.json`, together with the **experiment identity** fixed at first execution (model, generation settings, prompt hash, tools and their configuration, per-task limits, integrity-policy hash, app and Rig versions, source commit) and the size and hash of the full question set it was drawn from. Run ids look like `20261126T193000Z-a1b2c3`: sortable and validated before any file system use.
-- An **attempt** (`attempts/<task_id>.<n>.json`) is one execution of a task by the runner. It is append-only and never overwritten, failed and cancelled attempts included.
-- A **task result** (`tasks/<task_id>.json`) is the effective (latest) attempt. It holds the answer, raw answer, final message, status, error, timings, tokens, `accounting` (model requests, requests without usage, secondary-service calls, estimated costs, completeness), `sources` and the full trace.
-- **Resume** re-runs every question with no result, or whose result is `Failed` or `Cancelled`. `Answered`, `AnsweredAfterLimit` and `NoAnswer` are outcomes, not crashes, and are kept. A resume is **refused** if the configuration's fingerprint differs from the recorded one, or (unless `--allow-source-change`) if the source revision differs. It is also refused if a submission of the run may have been recorded.
+- A **run** is a frozen list of questions, stored as `data/runs/<run_id>/run.json`, together with the **experiment identity** fixed at first execution (model, generation settings, prompt hash, tools and their configuration, per-task limits, prices, integrity-policy hash, app and Rig versions, build-content digest, source commit, compiler) and the size and hash of the full question set it was drawn from. Run ids look like `20261126T193000Z-a1b2c3`: sortable and validated before any file system use.
+- An **attempt** is one execution of a task by the runner. It has two records, both created exclusively and never overwritten: `starts/<task_id>.<n>.json`, written **before** any billable work (with the run-level reservation), and `attempts/<task_id>.<n>.json`, its terminal result. A start without a terminal record belongs to a process that died; the next lock holder records it as `Interrupted`, charged at its full reservation.
+- A task's **effective result** is derived, not stored: the terminal attempt with the highest number. It holds the answer, raw answer, final message, status, error, timings, tokens, `accounting` (model requests, requests without or with partial usage, secondary-service calls, estimated costs, unreported-usage estimate, completeness), `sources`, `provenance` (experiment fingerprint, commit, build digest) and the full trace. Runs written before this layout keep a `tasks/<task_id>.json`, read only when a task has no attempt history.
+- **Resume** re-runs every question with no result, or whose result is `Failed`, `Cancelled` or `Interrupted`. `Answered`, `AnsweredAfterLimit` and `NoAnswer` are outcomes, not crashes, and are kept. A resume is **refused** if the configuration's fingerprint differs from the recorded one, or (unless `--allow-source-change`) if the source revision differs. It is also refused if a submission of the run may have been recorded.
 - **Definitions** (so that none of these is mistaken for another):
 
   | Term | Meaning |
@@ -22,11 +22,13 @@
 ## Runner behaviour
 
 - **One executor.** The runner holds the run's `flock` for the whole run; a second process gets "run is being executed or submitted by another process".
-- Tasks run with `EVAL_CONCURRENCY` (default 2) using `buffer_unordered`. Each task has one absolute deadline (`AGENT_TASK_TIMEOUT_SECS`) covering its attachment download too. Results are saved as they arrive: the attempt record first, then the effective result.
-- **Cost admission.** With `MAX_COST_USD_PER_RUN`, a task starts only if *known spend of every attempt so far* (failed and cancelled ones included, across resumes) + *reservations of running tasks* + *this task's ceiling* (`MAX_COST_USD_PER_TASK`, default $1) fits. Otherwise the run ends `BudgetExhausted` (resumable with a larger cap). Requests that never reported usage are charged a conservative one-request estimate under the default `refuse` policy. If the model or an enabled paid service has no price, the run does not start under `refuse`.
+- **Recovery first.** Holding the lock, the runner reconciles any unfinished attempt of a dead process (above). If such an attempt has no recorded reservation and no task ceiling can be charged, the run refuses to start until the operator decides.
+- **Dispatcher.** At most `EVAL_CONCURRENCY` (default 2) tasks run at once. For each task: admit it against the run ledger, persist its start record (if that fails, nothing starts and the run ends `StorageFailed`), then run it within one absolute deadline (`AGENT_TASK_TIMEOUT_SECS`) that covers its attachment download too. Each result is saved as it arrives, as a single exclusive record.
+- **Cost admission.** With `MAX_COST_USD_PER_RUN`, the next task gets one of three answers. *Admit*: settled spend of every attempt so far (failed, cancelled and interrupted ones included, across resumes) + reservations of running tasks + this task's ceiling (`MAX_COST_USD_PER_TASK`, default $1) fits. *Wait*: it would fit once running tasks settle, so the dispatcher waits for the next completion. *Unaffordable*: it would not fit even with nothing reserved, so the run ends `BudgetExhausted` (resumable with a larger cap). Each attempt is charged its reported spend plus a conservative projection of anything it could not report. If the model or an enabled paid service has no price, the run does not start under the default `refuse` policy.
+- **Inside a task**, one `TaskLedger` admits every billable operation (model requests, the forced answer, search, transcription, video) against the task cap, so the task ceiling the runner reserves is one the task actually enforces ([09](09-deterministic-vs-probabilistic.md#guarantee-register)).
 - **Stop** (first Ctrl-C, web "Stop"): no new task starts; running tasks finish within their deadlines and are saved; status `Cancelled`.
 - **Abort** (second Ctrl-C, web "Abort now"): running tasks are interrupted at their next await point and **saved** as `Cancelled`, with in-flight requests counted as "usage unknown" (they may still be billed); status `Aborted`. A third Ctrl-C exits without saving.
-- **Storage failure:** if a result cannot be saved, no new task starts, the run ends `StorageFailed` with a note, and the command fails with the error. Fix the storage, then resume.
+- **Storage failure:** if a start record or a result cannot be saved, or a record cannot be read (an unreadable directory is an error, never "no records"), no new task starts, the run ends `StorageFailed` with a note, and the command fails with the error. Fix the storage, then resume; an attempt whose result was lost is recorded as `Interrupted` and charged.
 - **Statuses:** `Created`, `Running`, `Completed`, `Cancelled`, `Aborted`, `BudgetExhausted`, `Interrupted` (found at startup with no live holder of the lock), `Incomplete`, `StorageFailed`. All except `Completed` are resumable.
 - An attachment download failure is recorded as a `Failed` task, and no model call is made.
 - **Logs** record task id, status, `has_answer`, timings and counts, never answers.
@@ -66,8 +68,12 @@ cargo run -- results --run-id 20261126T193000Z-a1b2c3 --json > run.json      # e
 cargo run -- submit --run-id 20261126T193000Z-a1b2c3                         # dry run: prints the candidate and its digest
 cargo run -- submit --run-id 20261126T193000Z-a1b2c3 --confirm --candidate <DIGEST>   # sends exactly that candidate; type the username
 cargo run -- submit --run-id … --confirm --candidate <DIGEST> --override-previous 1   # only after checking the leaderboard
+cargo run -- smoke --capability calculator --capability python             # offline checks, free
+cargo run -- smoke --capability all --max-cost-usd 0.25                      # live checks within an envelope
 cargo run -- serve                                                            # web app
 ```
+
+`smoke` checks one capability at a time on synthetic inputs, through the same code the agent uses; paid checks are skipped unless `--max-cost-usd` authorises an envelope, and unconfigured providers are reported as unverified. Details in [19](19-second-independent-review.md#r2-smoke--synthetic-live-provider-checks).
 
 A trace, as printed by `solve` and `results --task-id`:
 
@@ -90,13 +96,15 @@ See [07-gaia-api](07-gaia-api.md), `src/eval/submission.rs` and [ADR-0012](adr/0
 3. **Acquire.** `submit` takes the run lock, rebuilds the candidate and refuses if the digest changed, then creates `submissions/<n>.json` in state `Pending` with create-exclusive semantics.
 4. **Send once** and record what the outcome proves.
 
+The **whole** submission history decides whether a new attempt needs an override: the blocking attempt is the latest one that may have been recorded (`Pending`, `Succeeded`, `Uncertain`), even if rejected attempts came after it. `--override-previous N` must name exactly that attempt, and it authorises this one request only. An unreadable history, or a `Pending` record that cannot be made durable, means nothing is sent. If the outcome cannot be recorded after the POST, the command reports what the server answered and the attempt stays `Pending` (unknown) on disk. The dry run also prints the evaluated commit and build digest, and warns unless `AGENT_CODE_URL` names that commit (`…/tree/<commit>`).
+
 ```mermaid
 stateDiagram-v2
   [*] --> Pending: created exclusively before the POST
   Pending --> Succeeded: 2xx + readable ScoreResponse
-  Pending --> Rejected: 4xx (nothing recorded, per the API contract)
+  Pending --> Rejected: 400, 404, 422 (documented for invalid input; nothing recorded)
   Pending --> NotSent: connection never established
-  Pending --> Uncertain: timeout, lost connection, 5xx, 3xx, unreadable 2xx
+  Pending --> Uncertain: timeout, lost connection, other 4xx, 5xx, 3xx, unreadable 2xx
   Rejected --> [*]: a new attempt n+1 may be made
   NotSent --> [*]: a new attempt n+1 may be made
   Succeeded --> [*]: attempt n+1 only with an explicit override naming n

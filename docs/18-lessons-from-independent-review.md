@@ -12,7 +12,7 @@ That is the central lesson of this chapter. **Deterministic code does not, by be
 6. what remains;
 7. how the lesson carries over to other agents.
 
-The tracker with the formal dispositions is [17](17-independent-review-and-remediation.md).
+The tracker with the formal dispositions is [17](17-independent-review-and-remediation.md). A second review found eight more defects in the same deterministic layer; its lessons, A–H, are [at the end of this chapter](#second-review-lessons) and its tracker is [19](19-second-independent-review.md).
 
 ---
 
@@ -286,3 +286,124 @@ let rest = &output[start + "final answer".len()..];   // offset from `lower`, ap
 | Answer quality | **nothing deterministic**: models, sources, evaluation | — |
 
 Deterministic orchestration bounds *what can happen*. It does not decide *what will happen*, and it is only as trustworthy as its own implementation. That implementation can contain races, wrong assumptions and plain bugs like any other code. The rule *deterministic by default* is the start of an engineering obligation, not a substitute for one.
+
+---
+
+## Second-review lessons
+
+The first remediation fixed every confirmed finding and added 60 tests. A second reviewer then found that several of the new mechanisms were themselves incomplete: a budget that recorded instead of admitting, a lifecycle that was correct only if the process survived, two writes standing for one fact. Each lesson below follows the same shape: the original implementation, a concrete failure, the correction, where it lives, its test, what remains, and how it generalises. Tracker: [19](19-second-independent-review.md).
+
+### A. Accounting is not admission control
+
+**Original.** The governor checked projected *model* cost against the task cap; the `ServiceMeter` checked *call counts* for search, transcription and video. Their sum was computed once, in `finish`, after everything had run.
+
+**Failure.** A task cap of $0.10; the model spends $0.06; a $0.05 search is admitted because its count is under the limit. The task ends at $0.11 (reproduced on the old commit). The run ledger had reserved $0.10 for it, so the run cap was wrong too.
+
+**Correction.** One `TaskLedger` per task (`src/agent/budget.rs`). Every billable operation asks it first, under one lock: `committed + in-flight + this operation + forced-answer reserve <= cap`. A model request holds its projection until its response settles it; a service call is charged when admitted. The final `Accounting` is produced by the same ledger.
+
+**Tests.** `tests/ledger.rs`; `agent::budget` unit tests, including 16 threads racing for capacity (exactly ⌊0.10/0.03⌋ admitted).
+
+**Remains.** Estimates, not invoices; a projection can be exceeded by one response.
+
+**In general.** A limit is enforced only where a decision to act is made. If a budget is computed after the action, it is a report. Put every consumer of a shared resource behind one admission point, and make that point the source of the final accounting, so the two cannot disagree.
+
+### B. In-memory correctness is not crash consistency
+
+**Original.** The runner reserved the task ceiling in memory, ran the task, and persisted the result when it came back.
+
+**Failure.** The process is killed after the provider received a request. Nothing about the attempt is on disk. On restart, spend is rebuilt from persisted attempts: the paid request is invisible, and the budget starts higher than it should.
+
+**Correction.** A durable attempt lifecycle (`src/eval/runner.rs::start_attempt`, `src/eval/store.rs::{begin_attempt, reconcile}`): persist a start record, with the reservation, *before* any billable work; refuse to start if it cannot be persisted; on recovery, turn every start without a terminal record into an `Interrupted` attempt charged at its full reservation.
+
+**Tests.** `tests/recovery.rs::a_killed_process_leaves_recoverable_evidence` re-executes its own test binary, waits until the child's request has reached the mock provider, and kills it with `SIGKILL`. An `async` cancellation would not prove the point: destructors and `select!` branches still run. A real kill runs nothing.
+
+**Remains.** The full reservation over-charges a crash that happened before any request. That is the safe direction.
+
+**In general.** Ask "what does the disk say if the process dies on this line?" for every line between deciding to spend and recording the spend. Write intent before effect (a journal entry, an outbox row), and give recovery a rule that never under-states what the effect might have cost.
+
+### C. Authoritative versus derived state
+
+**Original.** Saving an attempt wrote two files: the immutable attempt record, then the task's "effective result". Each write was atomic.
+
+**Failure.** The second write fails (or the process dies between them). The history shows a successful attempt; the effective result is missing or still shows an older failure. Resume reads the effective result, so it re-runs and re-bills completed work (reproduced).
+
+**Correction.** One authority: the attempt history. The effective result is *derived* on every read (the latest terminal attempt), so there is nothing to fall out of step (`RunStore::load_result`). Old runs' effective files are still read, but checked against the history: a contradiction is an explicit `Conflict`, never resolved silently.
+
+**Tests.** `tests/recovery.rs::{the_history_decides_the_effective_result, conflicting_records_are_errors}`.
+
+**Remains.** Deriving on every read costs a directory listing per task. That is trivial at 20 tasks, and could be cached if a run had thousands.
+
+**In general.** Two atomic writes do not make an atomic pair. When two records express one fact, make one of them the source of truth and compute the other, or write them in one atomic operation. A cache is fine as long as everything can be rebuilt from the authority and nothing makes decisions from the cache alone.
+
+### D. A lock protects only what you read after taking it
+
+**Original.** Recovery listed manifests, kept those in `Running`, then took each run's lock and set `Interrupted`.
+
+**Failure.** Between the listing and the lock, the executor completes the run and releases its lock. Recovery then takes the lock and overwrites `Completed` with `Interrupted`, based on what it read before.
+
+**Correction.** `RunStore::recover_run`: lock, *re-read*, act only if the state is still recoverable.
+
+**Test.** `store::recovery_revalidates_the_status_under_the_lock` reproduces the interleaving deterministically, with two store instances standing in for two processes.
+
+**Remains.** Advisory locks assume a local filesystem.
+
+**In general.** Check-then-act is only safe if the check happens *inside* the critical section. Anything read before the lock is a hint for choosing what to lock, never evidence for what to do.
+
+### E. Temporary versus permanent exhaustion
+
+**Original.** If the next task's reservation did not fit beside the running ones, the runner cancelled a permanent "budget hit" token.
+
+**Failure.** Run cap $1.50, task ceiling $1.00, tasks that actually cost $0.003. Task 1 holds $1.00; task 2 does not fit *right now*; the run ends `BudgetExhausted` with $0.003 spent. The old test asserted exactly that.
+
+**Correction.** Three admission outcomes (`src/eval/runner.rs::Ledger::admission`): *admit*; *wait*, when it would fit once reservations settle; *unaffordable*, when it would not fit even with nothing reserved. Settled spend only grows, so only the last is permanent. Waiting happens on task completions, so it never busy-loops, and stop, abort and storage failures interrupt it.
+
+**Tests.** `tests/recovery.rs::{settled_reservations_admit_waiting_tasks, genuine_exhaustion_stops_new_tasks, stop_and_abort_end_a_wait_for_capacity}`.
+
+**In general.** Before declaring a resource exhausted, ask whether anything currently held will come back. Reservations, leases, rate-limit windows and connection pools are all *temporarily* unavailable. Distinguish "not now" from "never", and wait on the event that changes the answer, not on a timer.
+
+### F. Unreadable is not absent: fail closed
+
+**Original.** Directory listings used `if let Ok(entries) = read_dir(...)`; a failed directory `fsync` was ignored; submission consulted only the latest record.
+
+**Failure.** A permissions problem or I/O error makes the attempts directory unreadable: the run sees no attempts and no spend (reproduced). The same pattern on submissions would mean "no previous submission", the one conclusion that authorises a public, irreversible POST. Separately, after `[Uncertain, Rejected]`, a new POST went out without acknowledging the uncertain attempt (reproduced).
+
+**Correction.** Only `NotFound` means absent; every other error propagates. Directory `fsync` errors propagate, so a record is reported as written only when it is durable. The whole submission history decides; an override must name the blocking attempt and authorises one request. No POST without a durable `Pending` record. If the outcome cannot be written, the error says what the server answered.
+
+**Tests.** Fault injection (`RunStore::faults()`), because permission tests are unreliable under root: `tests/evaluation.rs::{an_unreadable_submission_history_prevents_submission, no_post_without_a_durable_pending_record, a_lost_outcome_write_keeps_the_attempt_pending_and_reports_it, an_uncertain_attempt_stays_blocking_after_a_rejected_retry}`.
+
+**In general.** When a read feeds an authorisation decision, the error path must lead to "deny". Write down which conclusion each kind of error would lead to, and make sure none leads to the permissive one. Fault injection is how you test this. Waiting for a disk to fail is not a test strategy.
+
+### G. Experiment identity has layers
+
+| Layer | Identifies | Here |
+| --- | --- | --- |
+| Git revision | a commit, if there is one | `GAIA_SOURCE_COMMIT` (may be `unknown`) |
+| Source-content fingerprint | the exact build inputs, `.git` or not | `GAIA_SOURCE_SHA256` (`src/provenance.rs`) |
+| Dependency fingerprint | resolved dependency versions and checksums | part of the content digest (`Cargo.lock`) |
+| Toolchain | the compiler | `GAIA_RUSTC_VERSION` |
+| Execution configuration | model, prompts, tools, limits, **prices** | the experiment fingerprint |
+| Experiment identity | configuration plus build, compared on resume | `Experiment::compare` |
+| Reproducible build output | bit-identical binaries | **not claimed** |
+| Reproducible model behaviour | identical answers | **not possible** with sampled models |
+
+**Original.** Prices were missing from the fingerprint, though they decide admission; build identity was a commit, `unknown` in Docker.
+
+**Correction.** Prices are part of the fingerprint; a deterministic digest of the build inputs works without `.git`; every attempt and start record carries its provenance; candidates list the build digests behind their answers.
+
+**Tests.** `provenance::*`, `a_secondary_service_price_change_is_a_different_experiment`, `attempts_and_candidates_carry_build_provenance`.
+
+**In general.** Decide which inputs change *what the system does* (identity) and which only change *how it runs* (operations: keys, concurrency, paths). Identify builds by their contents rather than by metadata that can be missing, and record identity on each unit of work, not just on the container that holds it.
+
+### H. Compiling and passing audits is not licence compliance
+
+**Original.** `cargo deny` passed because `deny.toml` listed the AGPL calculator and GPL chess crates as exceptions; the project declared Apache-2.0.
+
+**Failure.** Anyone reusing the binary or image under Apache-2.0 alone would be distributing AGPL and GPL code against their terms. Neither the compiler, the tests nor the security audit would ever notice.
+
+**Correction.** Owner decision: keep Apache-2.0 and replace both crates. Candidates were judged on licence, maintenance, semantics, bounds and dependency footprint. The calculator became a closed parser of our own, because the maintained options were stale and the language is small. Chess moved to `cozy-chess` (MIT). Then: no exceptions in `deny.toml`; the official `LICENSE`; a generated `THIRD-PARTY-NOTICES.txt` that includes the texts of crates that publish none, shipped in the image; and a quality gate that fails when the notices go stale.
+
+**Tests.** Calculator and chess unit tests; `cargo deny check`; `scripts/third-party-notices.py --check`.
+
+**Remains.** This is policy verification, not legal advice. Three crates declare MIT without publishing a licence text; their notice uses the standard text, and it says so.
+
+**In general.** Licensing is a property of the *distributed artefact*, including transitive dependencies and bundled runtimes (here, a CPython WebAssembly build). Check it with a policy tool that has no silent exceptions, record the notices you owe, and treat a licence exception like a security exception: written down, justified, and temporary.

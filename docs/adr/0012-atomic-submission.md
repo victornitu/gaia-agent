@@ -10,6 +10,7 @@
   - `submit` takes the run's `flock`, rebuilds the candidate, refuses on any digest change, and creates `submissions/<n>.json` (`Pending`) by `hard_link` from a complete temporary file, which fails if the record exists.
   - One POST. The outcome is classified by what it proves: `NotSent` and `Rejected` mean not recorded; `Uncertain` and `Pending` mean unknown.
   - Only proven-unrecorded outcomes allow a new attempt without an explicit override naming the previous attempt.
+  - **Amended 2026-11-27** (second review R2-P2-04): the **whole** history decides. The blocking attempt is the latest one that may have been recorded, even if rejected attempts follow it, and an override must name it and authorises one request. Nothing is sent if the history cannot be read or the `Pending` record cannot be made durable. A lost outcome write is reported with the server's answer. Only 400, 404 and 422 (the API's documented errors) count as rejections; other 4xx are uncertain.
 - **Alternatives:**
   - SQLite with a transaction: also correct, but a dependency for one row per run.
   - A process mutex: insufficient across processes.

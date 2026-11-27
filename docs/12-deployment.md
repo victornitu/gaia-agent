@@ -4,9 +4,9 @@
 
 `Dockerfile` has three stages:
 
-1. **builder.** `rust:1.100-slim-bookworm`, pinned by multi-architecture index digest. Dependencies are compiled in their own cached layer, then `cargo build --release --locked`. `build.rs` records `GAIA_SOURCE_COMMIT` (a build argument; `unknown` when Hugging Face builds the image, since it passes no arguments) into every run's experiment identity. `rust-toolchain.toml` is deliberately not copied, so rustup does not download components.
+1. **builder.** `rust:1.100-slim-bookworm`, pinned by multi-architecture index digest. Dependencies are compiled in their own cached layer, then `cargo build --release --locked`. `build.rs` records a **digest of the build inputs** (`GAIA_SOURCE_SHA256`, computed from the copied sources, so it is available on Hugging Face too), the compiler version, and `GAIA_SOURCE_COMMIT` (a build argument; `unknown` when Hugging Face builds the image, since it passes no arguments) into every run's experiment identity and every attempt. `rust-toolchain.toml` is deliberately not copied, so rustup does not download components.
 2. **python-wasm.** `ADD --checksum=sha256:e5dc…a763` fetches CPython 3.12 for WASI. BuildKit refuses the build if the checksum differs.
-3. **runtime.** `debian:bookworm-slim` (digest-pinned) plus `ca-certificates` (not version-pinned: security updates are wanted), user `user` with UID 1000 (Hugging Face runs containers as UID 1000), the binary and the interpreter (mode 0444 in a 0755 directory). It listens on `0.0.0.0:7860` and logs JSON. Operational logs carry no answers.
+3. **runtime.** `debian:bookworm-slim` (digest-pinned) plus `ca-certificates` (not version-pinned: security updates are wanted), user `user` with UID 1000 (Hugging Face runs containers as UID 1000), the binary and the interpreter (mode 0444 in a 0755 directory), and `LICENSE` plus `THIRD-PARTY-NOTICES.txt` in `/usr/share/doc/gaia-agent/` (the notices cover every crate in the binary and the interpreter's components). It listens on `0.0.0.0:7860` and logs JSON. Operational logs carry no answers.
 
 No secrets exist at build time. API keys reach the app only as runtime environment variables (Space secrets).
 
@@ -52,9 +52,17 @@ The only scopes used are `openid profile`.
 
 An alternative that keeps the Space free: run the evaluation and submission locally with the CLI. The Space only needs to exist and be public, because `agent_code` must link to the code.
 
-## Verified environments
+## Verification
 
-See also [11-testing](11-testing.md#environments).
+See also [11-testing](11-testing.md#second-review-baseline). Second-review pass (2026-11-27):
+
+| Platform | Build | Checks |
+| --- | --- | --- |
+| linux/arm64 (native Docker) | exit 0; 251 MB (`docker image ls`) | `aarch64`, uid 1000; `LICENSE` and `THIRD-PARTY-NOTICES.txt` in `/usr/share/doc/gaia-agent/`; `doctor`: sources `8aaf1e3f…` (same digest as the local macOS build, without `.git`), sandbox loaded, live `GET /questions` → 20; `smoke` calculator, chess, document, python passed, completion `not_configured`; HTTP `/healthz`, `/`, `/questions` 200, `/runs` and `/runs/<id>/submit` 401, form `POST …/abort` 401; CSP header present |
+| linux/amd64 (`docker buildx`, emulated) | exit 0; listed at 59.7 MB by `docker image ls` (buildx-loaded image; the figure is not comparable with the arm64 one) | `x86_64`, uid 1000; notices present; `doctor`: the **same** sources digest `8aaf1e3f…`, sandbox loaded, `GET /questions` → 20; offline `smoke` checks passed (Python executed through wasmtime's x86-64 code); HTTP 200 public, 401 `/runs` |
+| Hugging Face Space | not done | not done |
+
+Earlier pass (2026-11-26):
 
 | Platform | Build | Smoke test |
 | --- | --- | --- |
@@ -66,13 +74,14 @@ See also [11-testing](11-testing.md#environments).
 
 This is **not done**; every step needs you.
 
-1. Review the branch: `git log --oneline main..rust-rig-agent`, `cargo test -- --skip sandbox`, `cargo test sandbox` (after `scripts/fetch-python-wasm.sh`).
+1. Review the branch: `git log --oneline main..rust-rig-agent`, then `scripts/fetch-python-wasm.sh && scripts/check.sh`.
 2. Create keys: Anthropic (required), Tavily or Brave (strongly recommended), OpenAI or Groq (audio), Gemini (video).
 3. Run locally first (see [13-benchmark-results](13-benchmark-results.md) for the staged protocol):
    ```bash
    cp .env.example .env   # fill in the keys and the per-call cost estimates
    cargo run -- doctor
-   cargo run -- evaluate --task-id <A> --task-id <B> --task-id <C> --label smoke
+   cargo run -- smoke --capability all --max-cost-usd 0.25    # stages B-E, synthetic inputs
+   cargo run -- evaluate --task-id <A> --task-id <B> --task-id <C> --label smoke-3
    cargo run -- results --run-id <RUN_ID>
    cargo run -- evaluate --all --label full
    cargo run -- submit --run-id <RUN_ID>                    # dry run: prints the candidate digest
@@ -84,5 +93,5 @@ This is **not done**; every step needs you.
    git push origin main
    ```
 6. Open `https://victornitu-final-assignment-template.hf.space`, sign in, and check that the dashboard shows all ✓.
-7. Submit one reviewed run: from the web Submission page (it shows the candidate digest your approval binds to), or `cargo run -- submit --run-id <RUN_ID> --confirm --candidate <DIGEST>` with the digest printed by the dry run. Record the server's response verbatim in [13-benchmark-results](13-benchmark-results.md).
+7. Set `AGENT_CODE_URL=https://huggingface.co/spaces/victornitu/Final_Assignment_Template/tree/<commit>` to the commit that produced the run (the dry run prints it and warns otherwise), so the link shows exactly the evaluated code. Then submit one reviewed run: from the web Submission page (it shows the candidate digest your approval binds to), or `cargo run -- submit --run-id <RUN_ID> --confirm --candidate <DIGEST>` with the digest printed by the dry run. Record the server's response verbatim in [13-benchmark-results](13-benchmark-results.md).
 8. Keep the Space public, as the course requires.

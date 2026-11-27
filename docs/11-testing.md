@@ -5,45 +5,87 @@ No test needs credentials, network access to paid services, or the real scoring 
 - **HTTP services** (scoring API, search, web pages, OIDC provider) are faked with `wiremock`.
 - **Data** is synthetic. No benchmark answer is used anywhere.
 
-The previous inventory (84 tests, 79 executed, sandbox skipped) is historical. The numbers below are from the remediation pass of 2026-11-26.
+Earlier inventories (84 tests, then 160) are historical. The numbers below are from the second-review pass of 2026-11-27.
 
-## Inventory (160 tests)
+## Inventory (215 tests)
 
 | Target | Count | Covers |
 | --- | --- | --- |
-| Unit, `src/**` | 88 | Config; SSRF classification and URL validation; the resolver; integrity rules (scoring and Space hosts, benchmark paths, answer pages, answer-hunting and copied queries, legitimate research); scoring-API types; attachments (detection, docx, zip, bombs, member floods, coordinate bombs, text cap, CSV rendering); tools; answer extraction (Unicode, ambiguity, adversarial syntax, 5,000 generated cases) and normalisation; budget model (projections, ceilings, unknown-cost policy, service meter); duplicate-call keys; store (ids, recovery honouring live locks, exclusive creation, concurrent writers, corrupt records); submission validation and digest matching; admin checks; redaction; **sandbox (12)** |
-| `tests/agent.rs` | 14 | Tool use; invalid arguments; duplicates; tool budget; token budget → forced answer; turn limit → forced answer; format retry; no answer; provider error; SSRF (as policy denials); injected instructions; untrusted content; research deadline → forced answer; attachments |
-| `tests/budget.rs` | 10 | P1-01: tool and token budgets across retries; retries within the deadline; forced answer within the remaining budget; model-call cap including the forced answer; secondary-service metering and pricing; unknown prices refused; usage-less responses; catalog pricing over the real wire; abort with uncertain usage |
-| `tests/evaluation.rs` | 28 | Runs, identity and attempts; attachment failures; resume with attempt history and spend; storage failure; corrupt records; run cost reservations; spend across resumes; unknown prices; experiment compatibility (model, tools, prompt, credentials, source); cancellation (before start, between tasks, during model requests, during a tool call); submission (payload, success and override, simultaneous submitters, stale candidate, executing run, timeout, 5xx, malformed 2xx, 4xx, not sent, pending after a crash); score reports and summaries |
-| `tests/integrity.rs` | 10 | P1-02, S-01, S-03: prompt policy; the scoring API directly and via redirect; withheld search results; answer-hunting queries never sent; legitimate research and provenance; prompt injection; credential forwarding; secret quarantine; the production client's policy |
-| `tests/oidc.rs` | 4 | S-04, against a mock OpenID provider with a per-run signing key: valid sign-in with PKCE and session rotation; non-admin 403; wrong nonce, audience, issuer, expiry or signature; bad state, replay and stray callbacks |
+| Unit, `src/**` | 116 | Config; SSRF classification and URL validation; the resolver; integrity rules; scoring-API types; attachments (detection, docx, zip, bombs, member floods, coordinate bombs, text cap, CSV rendering, **legacy spreadsheets refused**); **calculator** (exact integers, precedence, floats, functions, explicit errors, nesting bounds); **chess** (validation, SAN for castling, en passant, promotion and disambiguation, check evasion, stalemate, mates in one and two, bounded search, determinism); answer extraction and normalisation; **task ledger** (combined admission, in-flight and answer reserves, partial and missing usage, unknown-cost policy, 16-thread race); duplicate-call keys; store (ids, **recovery revalidated under the lock**, **reconciliation and its idempotence**, **unpriceable interrupted attempts**, **recovery under a storage fault**, exclusive creation, concurrent writers, corrupt records); submission validation, digest matching and **commit pinning**; **build-content digest** (4); **smoke inputs** (3); admin checks; redaction; sandbox (12) |
+| `tests/agent.rs` | 14 | Tool use; invalid arguments; duplicates; tool and token budgets; turn limit; format retry; no answer; provider error; SSRF as policy denials; injected instructions; untrusted content; research deadline; attachments |
+| `tests/budget.rs` | 10 | P1-01: budgets across retries; deadlines; forced answer; model-call cap; secondary-service metering; unknown prices; usage-less responses; catalog pricing over the real wire; abort with uncertain usage |
+| `tests/ledger.rs` | 6 | **R2-P1-01**: a search over the combined cap is refused; a fitting search is charged; the next request and the forced answer count secondary spend; retries keep combined spend; partial usage; unpriced services per policy |
+| `tests/evaluation.rs` | 36 | Runs, identity and attempts; attachment failures; resume and spend; storage failure (fault injection); **unreadable attempt directory**; corrupt records; **reservations serialise without exhausting the run**; spend across resumes; unknown prices; experiment compatibility including **prices**; cancellation; submission (payload, override, simultaneous submitters, stale candidate, executing run, timeout, 5xx, malformed 2xx, 422, **429 uncertain**, not sent, pending after a crash, **uncertain attempt still blocking after a rejected retry**, **unreadable history**, **no durable pending record**, **lost outcome write**); **build provenance on attempts and candidates**; score reports |
+| `tests/recovery.rs` | 12 | **R2-P1-02**: start persisted before the first request; failed start prevents requests; **real process kill** with recovery and no reset; one claim per attempt; corrupt start records; aborted attempts' accounting. **R2-P2-01**: waiting tasks admitted on settlement; genuine exhaustion; stop and abort while waiting; storage failure stops admissions. **R2-P2-02**: the history decides; conflicting records |
+| `tests/integrity.rs` | 11 | P1-02, S-01, S-03 and **R2-SEC-1** (protected values in queries, URLs and errors are redacted) |
+| `tests/oidc.rs` | 4 | S-04, against a mock OpenID provider |
 | `tests/web.rs` | 6 | Escaping, security headers, admin-only routes, no client-supplied identity, CSRF, invalid ids |
+
+### Fault injection
+
+`RunStore::faults()` arms named storage failure points (`attempt-start`, `attempt-record`, `list-attempts`, `list-submissions`, `submission-create`, `submission-update`, `manifest-write`). Tests use it to exercise fail-closed paths deterministically, on any OS and as any user; permission-based tests are unreliable (root ignores permissions). Nothing is armed unless a test arms it.
+
+### The crash test
+
+`tests/recovery.rs::a_killed_process_leaves_recoverable_evidence` re-executes the test binary itself as a child process (selected with an environment variable). The child starts a run against a mock provider that never answers and signals once the request has arrived; the parent then kills it with `SIGKILL` and inspects the run directory from outside. Unlike an `async` cancellation, a kill runs no destructors and no cleanup, so the test shows what the disk holds after a real crash.
 
 ## Quality gates
 
-`scripts/check.sh` runs every offline gate in order and stops at the first failure. It sets `REQUIRE_PYTHON_SANDBOX=1`, so a missing interpreter is a failure rather than a silent skip.
+`scripts/check.sh` runs every offline gate in order and stops at the first failure (`set -euo pipefail`; each gate's exit status is checked directly, never through a pipe). It sets `REQUIRE_PYTHON_SANDBOX=1`, so a missing interpreter is a failure rather than a silent skip.
 
-| Gate | Command | Result |
+| Gate | Command | Result (macOS arm64, 2026-11-27) |
 | --- | --- | --- |
 | Format | `cargo fmt --all -- --check` | exit 0 |
-| Lint | `cargo clippy --all-targets --all-features --locked -- -D warnings` | exit 0 |
-| Tests | `cargo test --all-features --locked` | exit 0; **160 passed, 0 failed, 0 ignored** |
-| Advisories | `cargo audit` | exit 0; 1 justified ignore, 8 unmaintained warnings |
-| Dependency policy | `cargo deny check` (`deny.toml`) | exit 0 (advisories, bans, licences, sources ok; duplicate-version warnings) |
+| Lint | `cargo clippy --all-targets --all-features --locked -- -D warnings` | exit 0, no warnings |
+| Tests | `cargo test --all-features --locked` | exit 0; **215 passed, 0 failed, 0 ignored** |
+| Advisories | `cargo audit` | exit 0; 1 justified ignore (RUSTSEC-2023-0071, test-only private-key use), 8 unmaintained warnings (allowed, listed in `.cargo/audit.toml`) |
+| Dependency policy | `cargo deny check` | exit 0: advisories, bans, **licences (no exceptions)**, sources ok; duplicate-version warnings only |
+| Third-party notices | `python3 scripts/third-party-notices.py --check` | exit 0 (up to date) |
 | Release build | `cargo build --release --locked` | exit 0 |
-| Examples | `cargo build --examples --locked`, then each example | exit 0 |
+| Examples | `cargo build --examples --locked`, then each of the three examples | exit 0 |
 
-## Environments
+## Second-review baseline
 
 | Environment | What ran | Result |
 | --- | --- | --- |
-| **macOS 26, arm64**, Rust 1.100.0 | `scripts/check.sh` (all gates, sandbox required) | exit 0; 160 passed |
-| **Linux arm64** container (`rust:1.100-slim-bookworm`, pinned digest), 14 CPUs | `cargo test --all-features --locked -j 2` with `REQUIRE_PYTHON_SANDBOX=1` | exit 0; **160 passed** (sandbox included). A first attempt with default parallelism failed to *link* the test binaries, most likely from memory pressure in the Docker VM (not a test failure); `-j 2` and no debug info fixed it |
-| **Linux arm64** image (`docker build`) | build; `doctor`; HTTP smoke | build exit 0, 247 MB; uid 1000; sandbox loaded; live `GET /questions` 20; `/healthz` 200, `/` 200, `/questions` 200, `/runs` 401, `/runs/<id>/submit` 401, `POST /runs/<id>/abort` 401; CSP header present |
-| **Linux amd64** (the Hugging Face target), under QEMU emulation | image build; `doctor`; HTTP smoke | build exit 0; x86_64; uid 1000; sandbox loads; live `GET /questions` 20; 200 public, 401 protected. **The test suite, including the sandbox tests, was not run on amd64** |
-| **Real Hugging Face Space** | — | **not done** (not pushed or deployed) |
+| **macOS 26, arm64**, Rust 1.100.0 | `scripts/check.sh` (all gates, sandbox required) | exit 0; **215 passed, 0 failed, 0 ignored** |
+| **Linux arm64** container (`rust:1.100-slim-bookworm`, pinned digest) | `cargo test --all-features --locked -j 2`, `REQUIRE_PYTHON_SANDBOX=1`, piped with `pipefail` and the exit status captured | `cargo test` exit 0; **215 passed, 0 failed, 0 ignored** (sandbox and crash test included) |
+| **Linux amd64** container (same image, `--platform linux/amd64`, emulated on Apple silicon) | same command, `-j 4`, then `--no-fail-fast` | parallel run: **214 passed, 1 failed**, `cargo test` exit 101. The failure is `agent::slow_tools_hit_the_task_timeout`: 2.91 s against its 2 s wall-clock assertion (1 s task deadline) while 14 tests shared emulated CPUs. That test alone: passed 3 of 3 (0.93 s); all of `tests/agent.rs` with `--test-threads=1`: 14 passed, exit 0. Unit tests, including the 12 sandbox tests (wasmtime generating x86-64 code), and every other target: passed. **Every test passes on amd64; one timing assertion is sensitive to CPU starvation under emulation** (G6 assumes an unstarved runtime). This is emulation, not native amd64 validation |
+| Docker images (arm64 native, amd64 emulated) | build, `doctor`, offline `smoke`, HTTP | both pass; identical build-content digest; details in [12](12-deployment.md#verification) |
+| Live checks without credentials | `gaia-agent smoke` for `calculator`, `chess`, `document`, `python`, `web-fetch`, `wikipedia` | all passed; `web-fetch` (example.com) and `wikipedia` (a 2019 revision) went to the live internet |
+| Paid providers | — | **not run**: no credentials, no authorised budget |
+
+### Native amd64 validation procedure
+
+On any x86_64 Linux machine with Docker (or a CI runner):
+
+```bash
+git clone --branch rust-rig-agent https://huggingface.co/spaces/victornitu/Final_Assignment_Template
+cd Final_Assignment_Template
+scripts/fetch-python-wasm.sh
+docker run --rm -v "$PWD":/src -w /src -e REQUIRE_PYTHON_SANDBOX=1 \
+  rust:1.100-slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126 \
+  bash -c 'set -o pipefail; cargo test --all-features --locked; echo "exit=$?"'
+```
+
+Expected: `exit=0` and the same test counts as above.
 
 ## Regression tests that reproduce the original defects
+
+Second review (reproduced on `e6287bd` in a separate worktree; log in [19](19-second-independent-review.md#method)):
+
+| Finding | Shown failing before the fix | Test now |
+| --- | --- | --- |
+| R2-P1-01 combined spend | yes: $0.11 against a $0.10 cap | `a_search_that_would_exceed_the_combined_cap_is_refused` |
+| R2-P2-01 temporary contention | yes: the old test asserted `BudgetExhausted` | `settled_reservations_admit_waiting_tasks` |
+| R2-P2-02 two writes | yes: completed task re-run on resume | `the_history_decides_the_effective_result` |
+| R2-P2-04 unreadable directory | yes: `Ok([])` | `an_unreadable_attempt_directory_stops_the_run_before_any_work` |
+| R2-P2-04 hidden uncertain submission | yes: POST sent without override | `an_uncertain_attempt_stays_blocking_after_a_rejected_retry` |
+| R2-SEC-1 sources unredacted | yes: test fails with the fix reverted | `protected_values_in_queries_urls_and_errors_are_redacted` |
+| R2-P1-02 crash evidence | by inspection (nothing written before the result) | `a_killed_process_leaves_recoverable_evidence` |
+| R2-P2-03 recovery race | not reproducible without a hook | `recovery_revalidates_the_status_under_the_lock` |
+
+First review:
 
 | Finding | Shown failing before the fix | Test now |
 | --- | --- | --- |
@@ -57,7 +99,8 @@ The previous inventory (84 tests, 79 executed, sandbox skipped) is historical. T
 
 - Live provider behaviour (credentials needed). Record-and-replay with `rig-cassette` is the next step.
 - The live OIDC flow against huggingface.co, and cookies inside the Space iframe.
-- `wikipedia`, `web_search` and `youtube_video` against their real APIs.
+- `web_search`, `youtube_video` and transcription against their real APIs (the `smoke` command exists for that; it needs credentials and an authorised envelope). `wikipedia` and `fetch_url` were checked live with `smoke`.
+- Transcription and video metering end to end: their clients have no mock endpoint; the ledger rules are unit-tested and the call sites are one line each.
 - Cancellation exactly at the moment of persistence (covered structurally: the save is not cancellable).
 - A parser hang past `PARSE_TIMEOUT` (no reliable synthetic hang input).
 - Advisory locks on network filesystems.

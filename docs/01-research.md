@@ -85,13 +85,13 @@ Versions are those in `Cargo.lock`.
 | HTTP | reqwest 0.13 (rustls) | Rig already uses it, so there is one HTTP stack. A custom DNS resolver enables the SSRF defence. |
 | Web | axum 0.8, tower-sessions 0.15, askama 0.16 | Small and maintained. Askama compiles templates and escapes HTML. |
 | OIDC | openidconnect 4.1 (no default features) | Discovery, PKCE, nonce and ID-token verification, with a 15-line adapter to our reqwest. |
-| Spreadsheets | calamine 0.38 | Pure Rust; reads xlsx, xls and ods. |
+| Spreadsheets | calamine 0.38 | Pure Rust; xlsx is streamed. Legacy xls, xlsb and ods are refused (2026-11-27, R2-SEC-2). |
 | PDF | pdf-extract 0.12 | Pure Rust. It can panic on bad input, so calls are wrapped in `catch_unwind`. |
 | DOCX/PPTX | zip 9 + quick-xml 0.42 | OOXML is zipped XML, so no extra dependency is needed. |
 | HTML → text | html2text 0.17 | Renders tables as text, which matters for Wikipedia. |
 | File types | infer 0.22 | Identifies files by magic number, not by name. |
-| Calculator | evalexpr 14 | A sandboxed expression evaluator with exact i64 integers. |
-| Chess | shakmaty 0.30 | A complete rules engine. |
+| Calculator | our own parser (`src/tools/calculator.rs`) | Replaced evalexpr 14 (AGPL-3.0-only) on 2026-11-27; see [19](19-second-independent-review.md). |
+| Chess | cozy-chess 0.3.4 (MIT) | Replaced shakmaty 0.30 (GPL-3.0-or-later) on 2026-11-27. |
 | Python | wasmtime 51 + CPython 3.12 WASI build (VMware Labs) | Real isolation without containers. See [ADR-0007](adr/0007-code-execution-policy.md). |
 
 ## Open questions

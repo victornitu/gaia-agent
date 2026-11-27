@@ -4,6 +4,8 @@ This is the authoritative tracker for the independent static review of the `rust
 
 The lessons behind these findings, written to teach rather than to track, are in [18-lessons-from-independent-review](18-lessons-from-independent-review.md).
 
+> A second independent review followed this remediation; its findings, fixes and evidence are tracked in [19](19-second-independent-review.md). Where they changed a mechanism described here (budgets, persistence, recovery, submission history, experiment identity, licensing), 19 is the current description.
+
 ## How to read this document
 
 - **Verified** gives the verdict on the finding: confirmed, partially confirmed, already resolved, incorrect, or dependent on an external assumption.
@@ -50,11 +52,11 @@ A temporary test file (`tests/review_repro.rs`, deleted afterwards) exercised fi
 | S-02 | P2 | Confirmed | Zip preflight; streamed xlsx with row, column and cell caps; text cap; parser timeout and concurrency limit | `attachments::tests` (5 new) | **Partially resolved**: legacy xls, xlsb and ods remain unbounded inside calamine |
 | S-03 | P2 | Confirmed and **reproduced** (credential forwarding); rest of SSRF already sound | Redirect-free API client for credential-bearing calls | `search_credentials_are_not_forwarded_on_redirect` | **Resolved** |
 | S-04 | P3 | Already sound; tests were missing | Mock OIDC provider tests; one unverified UI claim reworded | `tests/oidc.rs` (4) | **Resolved for our side**; live Hugging Face OAuth untested |
-| S-05 | P2 | Confirmed (MSRV mismatch, no deny policy) plus **new** S-06 | `deny.toml`; MSRV 1.100; digest-pinned base images; audit justification updated | `cargo deny check`, `cargo audit` | **Resolved**, except S-06, which needs an owner decision |
+| S-05 | P2 | Confirmed (MSRV mismatch, no deny policy) plus **new** S-06 | `deny.toml`; MSRV 1.100; digest-pinned base images; audit justification updated | `cargo deny check`, `cargo audit` | **Resolved**; S-06 resolved in the second review (R2-S06) |
 | N-01 | P1 (new) | Found during verification | `is_transient` also classifies `PromptError::Report` | `a_transient_failure_cannot_reset_the_tool_budget` (retries now happen) | **Resolved** |
 | N-02 | P2 (new) | Found during verification | `recover_interrupted` only marks runs whose lock is free | `store::a_running_run_held_by_a_live_process_is_not_marked_interrupted` | **Resolved** |
 | N-03 | P2 (new) | Found during verification | Temporary file names unique per process, thread and call | `store::concurrent_writers_never_produce_an_invalid_record` | **Resolved** |
-| S-06 | P2 (new) | Found by `cargo deny` | Licence conflict: `evalexpr` (AGPL-3.0-only) and `shakmaty` (GPL-3.0-or-later) under a crate declared Apache-2.0 | `deny.toml` names both as explicit exceptions, so a new copyleft dependency fails | **Blocked on an owner decision** |
+| S-06 | P2 (new) | Found by `cargo deny` | Licence conflict: `evalexpr` (AGPL-3.0-only) and `shakmaty` (GPL-3.0-or-later) under a crate declared Apache-2.0 | `deny.toml` named both as explicit exceptions; replaced in R2-S06 ([19](19-second-independent-review.md)) | **Resolved** (second review) |
 
 ---
 
@@ -565,6 +567,8 @@ These need a deployed Space.
 Until then, `deny.toml` makes these two the only accepted copyleft crates.
 
 ---
+
+**Update (second review, 2026-11-27).** Owner decision: keep Apache-2.0 and replace both crates. Done in R2-S06: our own calculator parser and `cozy-chess` (MIT); `cargo deny` passes with no exceptions; `LICENSE` and `THIRD-PARTY-NOTICES.txt` added. See [19](19-second-independent-review.md#r2-s06--dependency-licensing-owner-decision-keep-apache-20).
 
 ## Validation
 

@@ -84,12 +84,14 @@ sequenceDiagram
   E->>G: GET /questions
   E->>S: create run (questions, benchmark size, experiment identity)
   E->>S: take run lock; check identity, cost policy, prior submissions
-  loop each pending task, N concurrently
-    E->>E: stopped? aborted? storage ok? spend + reservations + ceiling ≤ cap?
+  E->>S: reconcile unfinished attempts of dead processes (charged at reservation)
+  loop each pending task, at most N at once
+    E->>E: stopped? aborted? storage ok? admit / wait for a settlement / unaffordable
+    E->>S: create starts/{task}.{n}.json (reservation) before any billable work
     E->>G: GET /files/{task_id} (if any, within the task deadline)
     E->>A: solve_with(question, attachment, deadline, abort)
-    A-->>E: TaskResult (answer, trace, accounting, sources)
-    E->>S: create attempts/{task}.{n}.json, then replace tasks/{task}.json
+    A-->>E: TaskResult (answer, trace, accounting from the task ledger, sources)
+    E->>S: create attempts/{task}.{n}.json (the only record of the result)
   end
   E->>S: status = Completed | Cancelled | Aborted | BudgetExhausted | Incomplete | StorageFailed
   U->>U: review results / inspector
@@ -189,7 +191,7 @@ The model sees the preamble, the question, the attachment (or a note about it) a
 
 ## Data, control and error flow
 
-- **State.** A run lives in `data/runs/<run_id>/`. The manifest freezes the question set and the experiment identity. Attempts are append-only; the effective result per task is replaced atomically. A run's `flock` makes one process at a time its executor or submitter. Web-session state lives in memory, so a restart signs everyone out. The active job lives in a `Mutex<Option<Job>>`, so only one runs at a time per server.
-- **Budgets** have three scopes: run (the ledger in the evaluator), task (one governor, one service meter, one absolute deadline) and attempt (Rig `max_turns`, duplicate detection, format retries). See [ADR-0011](adr/0011-execution-budget-scopes.md).
+- **State.** A run lives in `data/runs/<run_id>/`. The manifest freezes the question set and the experiment identity. Each attempt has a start record, written before it spends, and a terminal record; both are append-only. The attempt history is the only authority: a task's effective result is derived from it. A run's `flock` makes one process at a time its executor or submitter. Web-session state lives in memory, so a restart signs everyone out. The active job lives in a `Mutex<Option<Job>>`, so only one runs at a time per server.
+- **Budgets** have three scopes: run (the ledger in the evaluator), task (one governor, one `TaskLedger` admitting every billable operation against the combined cap, one absolute deadline) and attempt (Rig `max_turns`, duplicate detection, format retries). See [ADR-0011](adr/0011-execution-budget-scopes.md).
 - **Errors** are typed per layer (`NetError`, `GaiaError`, `ToolError`, `PromptError`, `StoreError`, `EvalError`, `SubmissionError`, `AppError`). Tool errors and policy denials become model-visible feedback, not failures. Provider errors fail a task after a retry if they are transient (`PromptError::Provider` or `PromptError::Report` marked retryable) and the retry fits the deadline. A failed task never stops the batch; a storage error does.
-- **Lifecycle of a run:** `Created → Running → Completed | Cancelled | Aborted | BudgetExhausted | Incomplete | StorageFailed`, plus `Interrupted` (detected at startup when no live process holds the lock). Every state except `Completed` can be resumed under the same experiment identity, and resuming re-runs missing, `Failed` and `Cancelled` tasks.
+- **Lifecycle of a run:** `Created → Running → Completed | Cancelled | Aborted | BudgetExhausted | Incomplete | StorageFailed`, plus `Interrupted` (detected at startup when no live process holds the lock). Every state except `Completed` can be resumed under the same experiment identity, and resuming re-runs missing, `Failed`, `Cancelled` and `Interrupted` tasks.

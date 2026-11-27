@@ -1,6 +1,6 @@
 # 00 — Implementation plan and status
 
-A working document, updated as the project progresses. Last update: 2026-11-26.
+A working document, updated as the project progresses. Last update: 2026-11-27.
 
 ## Starting point
 
@@ -29,20 +29,21 @@ The original history (21 commits) is preserved; work happens on the branch `rust
 | 6 Web app | Dashboard, questions, runs, inspector, submission review | ✅ done |
 | 7 Deployment | Dockerfile, Space metadata, OAuth, container smoke test | ✅ built and smoke-tested locally; ⏳ push needs owner approval |
 | 8 Hardening | Security tests, quality gates, `cargo audit` | ✅ done (see [11-testing](11-testing.md)) |
-| 8b Independent review | Verify and remediate P1/P2 findings; regression tests; `cargo deny`; `scripts/check.sh` | ✅ done, except the licence decision S-06 (see [17](17-independent-review-and-remediation.md)) |
+| 8b Independent review | Verify and remediate P1/P2 findings; regression tests; `cargo deny`; `scripts/check.sh` | ✅ done (see [17](17-independent-review-and-remediation.md)) |
+| 8c Second independent review | Shared task ledger, durable attempt lifecycle, scheduler, authoritative history, fail-closed storage, build provenance, copyleft replacement, `smoke` command | ✅ done (see [19](19-second-independent-review.md)) |
 | 9 Benchmarking | Smoke run, full run, comparison experiments | ⛔ blocked: no model or search credentials in this environment |
 | 10 Education | Docs, learning guide, journal, ADRs, examples | ✅ done |
 
 ## Blocked items and owner actions
 
-1. **Credentials.** No `ANTHROPIC_API_KEY` (or other model key) and no search key were available to the development session. Every live step is therefore unexecuted: the smoke evaluation, the full benchmark, comparisons and the official score. Steps to unblock: [12-deployment § Owner checklist](12-deployment.md#owner-checklist).
+1. **Credentials.** No `ANTHROPIC_API_KEY` (or other model key) and no search key were available to any session so far. Every live step is therefore unexecuted: the smoke evaluation, the full benchmark, comparisons and the official score. Steps to unblock: [12-deployment § Owner checklist](12-deployment.md#owner-checklist).
 2. **Python sandbox tests.** In the original session, the permission policy refused to execute the downloaded interpreter. In the remediation session (2026-11-26) all sandbox tests ran, 12 after the remediation, on macOS arm64 and in a Linux arm64 container. See [17](17-independent-review-and-remediation.md).
 3. **Deployment.** Pushing to the public Space and submitting to the leaderboard both need your explicit approval. Note that Hugging Face's docs say Docker Spaces "require a paid plan to create"; whether converting an existing Space counts as creating one is unverified (see [01-research](01-research.md#open-questions)).
 
 ## Next steps once unblocked
 
 1. `cargo run -- doctor`: everything you need should show ✓.
-2. The three-question controlled evaluation of [13 § Stage C](13-benchmark-results.md#stage-c--three-question-controlled-evaluation) (estimated under $1 on Sonnet 5.5), then inspect the traces.
+2. The live smoke checks and the three-question controlled evaluation: stages B–F of [13](13-benchmark-results.md#staged-plan) (estimated well under $1 on Sonnet 5.5), then inspect the traces.
 3. Fix general failure modes, never per-question ones (see [14-learning-guide ch. 14–15](14-learning-guide.md)). A fix changes the experiment identity, so evaluate in a new run.
 4. `cargo run -- evaluate --all --label full`, then `submit` (dry run, prints the candidate digest), review, and `submit --confirm --candidate <DIGEST>`.
 5. Record the results in [13-benchmark-results](13-benchmark-results.md).

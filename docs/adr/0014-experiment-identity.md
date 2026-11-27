@@ -1,16 +1,21 @@
 # ADR-0014 — Experiment identity and attempt history
 
-- **Status:** Accepted (2026-11-26, independent review P2-01, P2-02); amends ADR-0006
+- **Status:** Accepted (2026-11-26, independent review P2-01, P2-02); amends ADR-0006; amended 2026-11-27 (second review R2-P2-05)
 - **Context:** A resume used the current configuration under the original manifest, and a re-run overwrote the failed attempt, so runs could silently mix experiments and lose spend history.
 - **Decision:**
   - **Identity.** An `Experiment` record covers app and Rig versions, model, generation settings, a prompt hash, tools and tool configuration, per-task limits and an integrity-policy hash. It is fixed at first execution, and its fingerprint is compared on every execution. A mismatch is refused, naming what differs.
   - **Source revision** (from `build.rs` or `GAIA_SOURCE_COMMIT`): a change is refused unless `--allow-source-change`, which is recorded in the manifest.
   - **History.** Every attempt is written append-only (`attempts/<task>.<n>.json`) before the effective result is replaced. Summaries take spend from all attempts.
   - **Excluded:** credentials and operational settings (concurrency, run cap, paths).
+  - **Amendment (2026-11-27).**
+    - The fingerprint includes **prices** (model catalog prices and operator service prices), because they decide admission.
+    - Build identity is a **content digest** of the build inputs (`src/provenance.rs`, also compiled into `build.rs`), available without `.git`. It decides source compatibility. The Git commit and `rustc -V` are recorded beside it.
+    - Every attempt and start record carries its provenance; submission candidates list the build digests of their answers.
+    - Not claimed: reproducible binaries, reproducible model behaviour.
 - **Alternatives:**
   - Allow mixed runs with per-task identity: complicates every comparison.
   - Recording the configuration without comparing it: what we had.
 - **Consequences:**
   - A deliberate change of configuration means a new run.
-  - Images built by Hugging Face record the source as `unknown`.
+  - Images built by Hugging Face record the commit as `unknown`, but their content digest is known and matches a local build of the same sources.
 - **References:** [17 § P2-01](../17-independent-review-and-remediation.md#p2-01--resume-can-mix-experiments), [18 § 6–7](../18-lessons-from-independent-review.md), `src/eval/experiment.rs`.

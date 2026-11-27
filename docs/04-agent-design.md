@@ -54,9 +54,9 @@ Scopes are explicit ([ADR-0011](adr/0011-execution-budget-scopes.md)). **Task** 
 | Model turns | attempt | 24 | Rig `max_turns` → forced answer |
 | Model requests (forced answer included; one kept in reserve for it) | task | 32 | governor `on_completion_call` |
 | Tokens | task | 600,000 | governor: used + projected request + projected forced answer ≤ cap |
-| Estimated cost | task | $1 | governor, same projection, at catalog prices |
+| Estimated cost (model, forced answer and secondary services combined) | task | $1 | `TaskLedger`: committed + in flight + next + forced-answer reserve ≤ cap, at catalog and configured prices |
 | Tool calls | task | 30 | governor `on_dispatch` → `skip` with an explanation |
-| Search / transcription / video calls | task | 15 / 3 / 4 | `ServiceMeter`, counted when attempted |
+| Search / transcription / video calls | task | 15 / 3 / 4 | `TaskLedger`, counted and charged when admitted (count and money must both fit) |
 | Identical calls (same name and canonicalised arguments) | attempt | 2 | governor `on_dispatch` → `skip` |
 | Format retries | attempt | 2 | governor `on_model_turn_finished` |
 | Wall clock | task | 600 s | one absolute deadline (`TaskControl`): download, attempts, back-off, forced answer; research stops `min(timeout/5, 60 s)` early to leave room for the forced answer |
